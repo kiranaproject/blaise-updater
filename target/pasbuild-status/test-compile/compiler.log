@@ -1,0 +1,12 @@
+# Build command:
+fpc -Mobjfpc -O1 src/test/pascal/TestRunner.pas -FEtarget -oTestRunner -FUtarget/test-units -Futarget/units -Fu/home/afumi/.pasbuild/repository/florialib/0.0.1-SNAPSHOT/x86_64-linux-3.2.3/units -Fu/home/afumi/.pasbuild/repository/floria-core/0.0.1-SNAPSHOT/x86_64-linux-3.2.3/units -Fu/home/afumi/.pasbuild/repository/floria-path/0.0.1-SNAPSHOT/x86_64-linux-3.2.3/units -Fu/home/afumi/.pasbuild/repository/floria-image/0.0.1-SNAPSHOT/x86_64-linux-3.2.3/units -Fu/home/afumi/.pasbuild/repository/floria-dom/0.0.1-SNAPSHOT/x86_64-linux-3.2.3/units -Fu/home/afumi/.pasbuild/repository/floria-text/0.0.1-SNAPSHOT/x86_64-linux-3.2.3/units -Fu/home/afumi/.pasbuild/repository/floria-canvas/0.0.1-SNAPSHOT/x86_64-linux-3.2.3/units -Fu/home/afumi/.pasbuild/repository/floria-svg/0.0.1-SNAPSHOT/x86_64-linux-3.2.3/units -Fu/home/afumi/.pasbuild/repository/floria-gpu/0.0.1-SNAPSHOT/x86_64-linux-3.2.3/units -Fu/home/afumi/.pasbuild/repository/floria-xcb/0.0.1-SNAPSHOT/x86_64-linux-3.2.3/units -Fu/home/afumi/.pasbuild/repository/floria-toolkit/0.0.1-SNAPSHOT/x86_64-linux-3.2.3/units -Fu/home/afumi/.pasbuild/repository/floriajs/0.0.1-SNAPSHOT/x86_64-linux-3.2.3/units -Fu/home/afumi/.pasbuild/repository/floria-ftml/0.0.1-SNAPSHOT/x86_64-linux-3.2.3/units -Fusrc/main/pascal -Fusrc/main/pascal -Fusrc/test/pascal -gl
+
+Free Pascal Compiler version 3.2.3-912-g5c9b07b843 [2026/06/15] for x86_64
+Copyright (c) 1993-2026 by Florian Klaempfl and others
+Target OS: Linux for x86-64
+Compiling src/test/pascal/TestRunner.pas
+Compiling src/test/pascal/blaiseupdater.model.test.pas
+Compiling src/test/pascal/blaiseupdater.window.test.pas
+Compiling resource target/test-units/TestRunner.or
+Linking target/TestRunner
+353 lines compiled, 1.4 sec

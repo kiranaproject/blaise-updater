@@ -1,0 +1,11 @@
+import "./UpdaterMetrics.mjs" as Metrics
+
+Container {
+  styleClass: "updater-card";
+  anchors.left: parent.left;
+  anchors.leftMargin: Metrics.MARGIN_X;
+  anchors.right: parent.right;
+  anchors.rightMargin: Metrics.MARGIN_X;
+  drawFrame: false;
+  padding: 0;
+}

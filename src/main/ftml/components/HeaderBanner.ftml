@@ -1,0 +1,37 @@
+import "./UpdaterMetrics.mjs" as Metrics
+
+Container {
+  anchors.top: parent.top;
+  anchors.left: parent.left;
+  anchors.right: parent.right;
+  height: Metrics.HEADER_HEIGHT;
+  drawFrame: false;
+  padding: 0;
+
+  Label {
+    id: lblAppTitle;
+    anchors.top: parent.top;
+    anchors.topMargin: 10;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.MARGIN_X;
+    width: 320;
+    height: 22;
+    text: "Blaise Updater";
+    font: "Sans:bold 15";
+    selectable: false;
+  }
+
+  Label {
+    id: lblAppSubtitle;
+    anchors.top: lblAppTitle.bottom;
+    anchors.topMargin: 2;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.MARGIN_X;
+    width: 480;
+    height: 16;
+    text: "Bootstrap and track upstream graemeg/blaise";
+    font: "Sans 9";
+    styleClass: "dim";
+    selectable: false;
+  }
+}

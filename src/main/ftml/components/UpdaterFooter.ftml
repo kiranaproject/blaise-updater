@@ -1,0 +1,51 @@
+import "./UpdaterMetrics.mjs" as Metrics
+
+Container {
+  anchors.left: parent.left;
+  anchors.right: parent.right;
+  anchors.bottom: parent.bottom;
+  height: Metrics.FOOTER_HEIGHT;
+  drawFrame: false;
+  padding: 0;
+
+  Button {
+    id: btnClearLog;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.MARGIN_X;
+    anchors.verticalCenter: parent.verticalCenter;
+    width: 96;
+    height: Metrics.BTN_HEIGHT;
+    text: "Clear Log";
+  }
+
+  Button {
+    id: btnAbort;
+    anchors.right: btnBootstrapLocal.left;
+    anchors.rightMargin: 10;
+    anchors.verticalCenter: parent.verticalCenter;
+    width: 88;
+    height: Metrics.BTN_HEIGHT;
+    text: "Abort";
+    enabled: false;
+  }
+
+  Button {
+    id: btnBootstrapLocal;
+    anchors.right: btnUpdate.left;
+    anchors.rightMargin: 10;
+    anchors.verticalCenter: parent.verticalCenter;
+    width: 138;
+    height: Metrics.BTN_HEIGHT;
+    text: "Bootstrap Local";
+  }
+
+  Button {
+    id: btnUpdate;
+    anchors.right: parent.right;
+    anchors.rightMargin: Metrics.MARGIN_X;
+    anchors.verticalCenter: parent.verticalCenter;
+    width: 164;
+    height: Metrics.BTN_HEIGHT;
+    text: "Update & Bootstrap";
+  }
+}

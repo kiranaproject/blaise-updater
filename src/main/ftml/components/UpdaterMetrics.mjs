@@ -1,0 +1,9 @@
+export const WINDOW_WIDTH = 900;
+export const WINDOW_HEIGHT = 700;
+export const HEADER_HEIGHT = 56;
+export const FOOTER_HEIGHT = 56;
+export const MARGIN_X = 24;
+export const CARD_PAD_X = 18;
+export const CARD_GAP = 12;
+export const INPUT_HEIGHT = 28;
+export const BTN_HEIGHT = 32;

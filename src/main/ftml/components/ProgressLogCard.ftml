@@ -1,0 +1,61 @@
+import "./UpdaterMetrics.mjs" as Metrics
+import "./UpdaterCard.ftml"
+
+UpdaterCard {
+
+  Label {
+    id: lblPhaseStatus;
+    anchors.top: parent.top;
+    anchors.topMargin: 12;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.CARD_PAD_X;
+    anchors.right: lblPercent.left;
+    anchors.rightMargin: 8;
+    height: 18;
+    text: "Idle";
+    font: "Sans:bold 11";
+    selectable: false;
+  }
+
+  Label {
+    id: lblPercent;
+    anchors.top: parent.top;
+    anchors.topMargin: 12;
+    anchors.right: parent.right;
+    anchors.rightMargin: Metrics.CARD_PAD_X;
+    width: 60;
+    height: 18;
+    text: "0%";
+    font: "Sans 10";
+    alignment: "right";
+    selectable: false;
+  }
+
+  ProgressBar {
+    id: pbProgress;
+    anchors.top: lblPhaseStatus.bottom;
+    anchors.topMargin: 8;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.CARD_PAD_X;
+    anchors.right: parent.right;
+    anchors.rightMargin: Metrics.CARD_PAD_X;
+    height: 10;
+    min: 0;
+    max: 1;
+    value: 0;
+  }
+
+  TextArea {
+    id: txtLog;
+    anchors.top: pbProgress.bottom;
+    anchors.topMargin: 10;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.CARD_PAD_X;
+    anchors.right: parent.right;
+    anchors.rightMargin: Metrics.CARD_PAD_X;
+    anchors.bottom: parent.bottom;
+    anchors.bottomMargin: 12;
+    readOnly: true;
+    placeholder: "Bootstrap output log will stream here...";
+  }
+}

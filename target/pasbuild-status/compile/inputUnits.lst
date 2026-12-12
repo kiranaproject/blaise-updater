@@ -1,0 +1,5 @@
+src/main/pascal/blaise-updater.pas
+src/main/pascal/blaiseupdater.model.pas
+src/main/pascal/blaiseupdater.styles.pas
+src/main/pascal/blaiseupdater.window.pas
+src/main/pascal/blaiseupdater.worker.pas

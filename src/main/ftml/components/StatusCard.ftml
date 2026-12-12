@@ -1,0 +1,120 @@
+import "./UpdaterMetrics.mjs" as Metrics
+import "./UpdaterCard.ftml"
+
+UpdaterCard {
+  height: 122;
+
+  Label {
+    id: lblStatusHeading;
+    anchors.top: parent.top;
+    anchors.topMargin: 12;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.CARD_PAD_X;
+    width: 320;
+    height: 18;
+    text: "Toolchain & Upstream Status";
+    font: "Sans:bold 12";
+    selectable: false;
+  }
+
+  Button {
+    id: btnTheme;
+    anchors.top: parent.top;
+    anchors.topMargin: 8;
+    anchors.right: btnCheckUpdates.left;
+    anchors.rightMargin: 8;
+    width: 112;
+    height: 26;
+    text: "Dark Mode";
+    flat: true;
+  }
+
+  Button {
+    id: btnCheckUpdates;
+    anchors.top: parent.top;
+    anchors.topMargin: 8;
+    anchors.right: parent.right;
+    anchors.rightMargin: Metrics.CARD_PAD_X;
+    width: 138;
+    height: 26;
+    text: "Check Updates";
+  }
+
+  Label {
+    id: lblLocalKey;
+    anchors.top: lblStatusHeading.bottom;
+    anchors.topMargin: 10;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.CARD_PAD_X;
+    width: 118;
+    height: 18;
+    text: "Local Checkout:";
+    font: "Sans 10";
+    styleClass: "dim";
+    selectable: false;
+  }
+
+  Label {
+    id: lblLocalValue;
+    anchors.top: lblLocalKey.top;
+    anchors.left: lblLocalKey.right;
+    anchors.leftMargin: 8;
+    anchors.right: parent.right;
+    anchors.rightMargin: Metrics.CARD_PAD_X;
+    height: 18;
+    text: "Checking local installation...";
+    font: "Sans:bold 10";
+  }
+
+  Label {
+    id: lblActiveKey;
+    anchors.top: lblLocalKey.bottom;
+    anchors.topMargin: 6;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.CARD_PAD_X;
+    width: 118;
+    height: 18;
+    text: "Active Binary:";
+    font: "Sans 10";
+    styleClass: "dim";
+    selectable: false;
+  }
+
+  Label {
+    id: lblActiveValue;
+    anchors.top: lblActiveKey.top;
+    anchors.left: lblActiveKey.right;
+    anchors.leftMargin: 8;
+    anchors.right: parent.right;
+    anchors.rightMargin: Metrics.CARD_PAD_X;
+    height: 18;
+    text: "Probing binaries...";
+    font: "Sans 10";
+  }
+
+  Label {
+    id: lblRemoteKey;
+    anchors.top: lblActiveKey.bottom;
+    anchors.topMargin: 6;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.CARD_PAD_X;
+    width: 118;
+    height: 18;
+    text: "GitHub Remote:";
+    font: "Sans 10";
+    styleClass: "dim";
+    selectable: false;
+  }
+
+  Label {
+    id: lblRemoteValue;
+    anchors.top: lblRemoteKey.top;
+    anchors.left: lblRemoteKey.right;
+    anchors.leftMargin: 8;
+    anchors.right: parent.right;
+    anchors.rightMargin: Metrics.CARD_PAD_X;
+    height: 18;
+    text: "Not checked yet";
+    font: "Sans 10";
+  }
+}

@@ -1,0 +1,217 @@
+import "./UpdaterMetrics.mjs" as Metrics
+import "./UpdaterCard.ftml"
+
+UpdaterCard {
+  height: 214;
+
+  Label {
+    id: lblConfigHeading;
+    anchors.top: parent.top;
+    anchors.topMargin: 12;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.CARD_PAD_X;
+    width: 280;
+    height: 18;
+    text: "Bootstrap Configuration";
+    font: "Sans:bold 12";
+    selectable: false;
+  }
+
+  // Row 1: Workspace Dir
+  Label {
+    id: lblWorkspace;
+    anchors.top: lblConfigHeading.bottom;
+    anchors.topMargin: 14;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.CARD_PAD_X;
+    width: 112;
+    height: 20;
+    text: "Workspace Dir";
+    font: "Sans 10";
+    selectable: false;
+  }
+
+  TextInput {
+    id: txtWorkspaceDir;
+    anchors.verticalCenter: lblWorkspace.verticalCenter;
+    anchors.left: lblWorkspace.right;
+    anchors.leftMargin: 8;
+    anchors.right: btnBrowseWorkspace.left;
+    anchors.rightMargin: 8;
+    height: Metrics.INPUT_HEIGHT;
+    placeholder: "/home/user/blaise/files";
+  }
+
+  Button {
+    id: btnBrowseWorkspace;
+    anchors.verticalCenter: lblWorkspace.verticalCenter;
+    anchors.right: parent.right;
+    anchors.rightMargin: Metrics.CARD_PAD_X;
+    width: 98;
+    height: Metrics.INPUT_HEIGHT;
+    text: "Browse...";
+  }
+
+  // Row 2: Git Repository + Branch
+  Label {
+    id: lblRepo;
+    anchors.top: lblWorkspace.bottom;
+    anchors.topMargin: 16;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.CARD_PAD_X;
+    width: 112;
+    height: 20;
+    text: "Git Repository";
+    font: "Sans 10";
+    selectable: false;
+  }
+
+  TextInput {
+    id: txtRepoUrl;
+    anchors.verticalCenter: lblRepo.verticalCenter;
+    anchors.left: lblRepo.right;
+    anchors.leftMargin: 8;
+    anchors.right: lblBranch.left;
+    anchors.rightMargin: 14;
+    height: Metrics.INPUT_HEIGHT;
+    placeholder: "https://github.com/graemeg/blaise.git";
+  }
+
+  Label {
+    id: lblBranch;
+    anchors.verticalCenter: lblRepo.verticalCenter;
+    anchors.right: txtBranch.left;
+    anchors.rightMargin: 8;
+    width: 48;
+    height: 20;
+    text: "Branch";
+    font: "Sans 10";
+    selectable: false;
+  }
+
+  TextInput {
+    id: txtBranch;
+    anchors.verticalCenter: lblRepo.verticalCenter;
+    anchors.right: parent.right;
+    anchors.rightMargin: Metrics.CARD_PAD_X;
+    width: 110;
+    height: Metrics.INPUT_HEIGHT;
+    text: "master";
+  }
+
+  // Row 3: Target Ref, Seed Release, Install Dir
+  Label {
+    id: lblTargetRef;
+    anchors.top: lblRepo.bottom;
+    anchors.topMargin: 16;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.CARD_PAD_X;
+    width: 112;
+    height: 20;
+    text: "Target Ref";
+    font: "Sans 10";
+    selectable: false;
+  }
+
+  TextInput {
+    id: txtTargetRef;
+    anchors.verticalCenter: lblTargetRef.verticalCenter;
+    anchors.left: lblTargetRef.right;
+    anchors.leftMargin: 8;
+    width: 120;
+    height: Metrics.INPUT_HEIGHT;
+    text: "HEAD";
+  }
+
+  Label {
+    id: lblSeedTag;
+    anchors.verticalCenter: lblTargetRef.verticalCenter;
+    anchors.left: txtTargetRef.right;
+    anchors.leftMargin: 14;
+    width: 72;
+    height: 20;
+    text: "Seed Tag";
+    font: "Sans 10";
+    selectable: false;
+  }
+
+  TextInput {
+    id: txtSeedTag;
+    anchors.verticalCenter: lblTargetRef.verticalCenter;
+    anchors.left: lblSeedTag.right;
+    anchors.leftMargin: 6;
+    width: 100;
+    height: Metrics.INPUT_HEIGHT;
+    text: "auto";
+  }
+
+  Label {
+    id: lblBinDir;
+    anchors.verticalCenter: lblTargetRef.verticalCenter;
+    anchors.left: txtSeedTag.right;
+    anchors.leftMargin: 14;
+    width: 68;
+    height: 20;
+    text: "Bin Dir";
+    font: "Sans 10";
+    selectable: false;
+  }
+
+  TextInput {
+    id: txtBinDir;
+    anchors.verticalCenter: lblTargetRef.verticalCenter;
+    anchors.left: lblBinDir.right;
+    anchors.leftMargin: 6;
+    anchors.right: parent.right;
+    anchors.rightMargin: Metrics.CARD_PAD_X;
+    height: Metrics.INPUT_HEIGHT;
+    placeholder: "~/.local/bin";
+  }
+
+  // Row 4: Options (2x2 clean grid)
+  CheckBox {
+    id: chkFastDirectFirst;
+    anchors.top: lblTargetRef.bottom;
+    anchors.topMargin: 14;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.CARD_PAD_X;
+    width: 280;
+    height: 24;
+    text: "Try 1-step direct build first";
+    checked: true;
+  }
+
+  CheckBox {
+    id: chkVerifyFixpoint;
+    anchors.top: chkFastDirectFirst.top;
+    anchors.left: chkFastDirectFirst.right;
+    anchors.leftMargin: 24;
+    width: 280;
+    height: 24;
+    text: "Verify Self-Hosting Fixpoint";
+    checked: true;
+  }
+
+  CheckBox {
+    id: chkInstallSymlinks;
+    anchors.top: chkFastDirectFirst.bottom;
+    anchors.topMargin: 6;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.CARD_PAD_X;
+    width: 280;
+    height: 24;
+    text: "Install Symlinks (blaise, pdr)";
+    checked: true;
+  }
+
+  CheckBox {
+    id: chkPasbuildStage;
+    anchors.top: chkInstallSymlinks.top;
+    anchors.left: chkFastDirectFirst.right;
+    anchors.leftMargin: 24;
+    width: 280;
+    height: 24;
+    text: "Stage Compiler via PasBuild";
+    checked: true;
+  }
+}
