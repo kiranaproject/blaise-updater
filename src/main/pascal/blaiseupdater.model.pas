@@ -3,12 +3,11 @@
 
 unit BlaiseUpdater.Model;
 
-{$mode objfpc}{$H+}
-
 interface
 
 uses
-  Classes, SysUtils, IniFiles, fpjson, jsonparser;
+  Classes, SysUtils, StrUtils, Generics.Collections, IO.Files, Streams,
+  Json.Types, Json.Reader, Floria.Toolkit.Types;
 
 type
   TUpdaterPhase = (
@@ -67,7 +66,7 @@ type
     RemoteTarballUrl     : string;
     RemoteHeadShort      : string;
     RemoteHeadFull       : string;
-    BehindCount          : Integer;
+    BehindCount          : Int32;
     UpdateAvailable      : Boolean;
     PasbuildPath         : string;
     ErrorMessage         : string;
@@ -75,6 +74,7 @@ type
 
 function DefaultConfigIniPath(): string;
 function DefaultUpdaterConfig(): TUpdaterConfig;
+procedure ClearLocalBlaiseStatus(out AStatus: TLocalBlaiseStatus);
 function LoadUpdaterConfig(const AIniPath: string = ''): TUpdaterConfig;
 procedure SaveUpdaterConfig(const AConfig: TUpdaterConfig; const AIniPath: string = '');
 function ValidateUpdaterConfig(const AConfig: TUpdaterConfig; out AError: string): Boolean;
@@ -84,7 +84,7 @@ function ExpectedReleaseTarballName(const ATag, AArchSuffix: string): string;
 function ComputePreReleaseDirName(const ACompilerVersion: string): string;
 function ParseGitHubReleaseJson(const AJson, AArchSuffix: string): TRemoteReleaseInfo;
 function ParseGitLsRemoteSha(const AOutput, ABranch: string): string;
-function ParseBootstrapProgressLine(const ALine: string; out AStepIdx, AStepTotal: Integer; out AStepDesc: string): Boolean;
+function ParseBootstrapProgressLine(const ALine: string; out AStepIdx, AStepTotal: Int32; out AStepDesc: string): Boolean;
 function ParseRollingInstalledLine(const ALine: string; out ABinPath, AVersion: string): Boolean;
 function BuildSelfContainedCfgContent(): string;
 function PhaseToLabel(APhase: TUpdaterPhase): string;
@@ -94,13 +94,38 @@ function DeleteDirectoryRecursive(const ADir: string): Boolean;
 
 implementation
 
+procedure ClearLocalBlaiseStatus(out AStatus: TLocalBlaiseStatus);
+begin
+  AStatus.WorkspaceExists := False;
+  AStatus.IsGitRepo := False;
+  AStatus.CurrentBranch := '';
+  AStatus.LocalCommitShort := '';
+  AStatus.LocalCommitFull := '';
+  AStatus.LocalCommitSubject := '';
+  AStatus.LocalDescribeTag := '';
+  AStatus.LatestLocalReleaseTag := '';
+  AStatus.LatestPreTag := '';
+  AStatus.ActiveBinaryPath := '';
+  AStatus.ActiveBinaryVersion := '';
+  AStatus.CompilerTargetBinary := '';
+  AStatus.AvailableSeedTags := '';
+  AStatus.RemoteLatestTag := '';
+  AStatus.RemoteTarballUrl := '';
+  AStatus.RemoteHeadShort := '';
+  AStatus.RemoteHeadFull := '';
+  AStatus.BehindCount := -1;
+  AStatus.UpdateAvailable := False;
+  AStatus.PasbuildPath := '';
+  AStatus.ErrorMessage := '';
+end;
+
 function ExpandHomePath(const APath: string): string;
 var
   homeDir: string;
 begin
   Result := Trim(APath);
   if Result = '' then Exit('');
-  if (Result = '~') or (Copy(Result, 1, 2) = '~/') then
+  if (Result = '~') or ((Length(Result) >= 2) and (Copy(Result, 0, 2) = '~/')) then
   begin
     homeDir := ExcludeTrailingPathDelimiter(GetEnvironmentVariable('HOME'));
     if homeDir <> '' then
@@ -108,7 +133,7 @@ begin
       if Result = '~' then
         Result := homeDir
       else
-        Result := homeDir + Copy(Result, 2, Length(Result) - 1);
+        Result := homeDir + Copy(Result, 1, Length(Result) - 1);
     end;
   end;
 end;
@@ -142,10 +167,24 @@ begin
   Result.DryRun := False;
 end;
 
+function ParseIniBool(const AVal: string; ADefault: Boolean): Boolean;
+var
+  s: string;
+begin
+  s := LowerCase(Trim(AVal));
+  if (s = '1') or (s = 'true') or (s = 'yes') or (s = 'on') then
+    Result := True
+  else if (s = '0') or (s = 'false') or (s = 'no') or (s = 'off') then
+    Result := False
+  else
+    Result := ADefault;
+end;
+
 function LoadUpdaterConfig(const AIniPath: string): TUpdaterConfig;
 var
-  path: string;
-  ini: TIniFile;
+  path, content, line, section, key, val: string;
+  lines: TList<string>;
+  i, eqPos: Int32;
 begin
   Result := DefaultUpdaterConfig();
   path := AIniPath;
@@ -153,28 +192,82 @@ begin
     path := DefaultConfigIniPath();
   if not FileExists(path) then Exit;
 
-  ini := TIniFile.Create(path);
   try
-    Result.WorkspaceDir := ExpandHomePath(ini.ReadString('Paths', 'WorkspaceDir', Result.WorkspaceDir));
-    Result.BinInstallDir := ExpandHomePath(ini.ReadString('Paths', 'BinInstallDir', Result.BinInstallDir));
-    Result.RepoUrl := Trim(ini.ReadString('Source', 'RepoUrl', Result.RepoUrl));
-    Result.Branch := Trim(ini.ReadString('Source', 'Branch', Result.Branch));
-    Result.TargetRef := Trim(ini.ReadString('Source', 'TargetRef', Result.TargetRef));
-    Result.SeedReleaseTag := Trim(ini.ReadString('Source', 'SeedReleaseTag', Result.SeedReleaseTag));
-    Result.LastBuiltSha := Trim(ini.ReadString('State', 'LastBuiltSha', Result.LastBuiltSha));
-    Result.FastDirectFirst := ini.ReadBool('Options', 'FastDirectFirst', Result.FastDirectFirst);
-    Result.VerifyFixpoint := ini.ReadBool('Options', 'VerifyFixpoint', Result.VerifyFixpoint);
-    Result.InstallSymlinks := ini.ReadBool('Options', 'InstallSymlinks', Result.InstallSymlinks);
-    Result.PasbuildBuildCompiler := ini.ReadBool('Options', 'PasbuildBuildCompiler', Result.PasbuildBuildCompiler);
-  finally
-    ini.Free();
+    content := FtReadTextFile(path);
+  except
+    Exit;
   end;
+
+  section := '';
+  lines := SplitLines(content);
+  for i := 0 to lines.Count - 1 do
+  begin
+    line := Trim(lines[i]);
+    if (line = '') or (line[0] = Ord(';')) or (line[0] = Ord('#')) then
+      Continue;
+
+    if (line[0] = Ord('[')) and (line[Length(line) - 1] = Ord(']')) then
+    begin
+      section := LowerCase(Trim(Copy(line, 1, Length(line) - 2)));
+      Continue;
+    end;
+
+    eqPos := Pos('=', line);
+    if eqPos <= 0 then
+      Continue;
+
+    key := LowerCase(Trim(Copy(line, 0, eqPos)));
+    val := Trim(Copy(line, eqPos + 1, Length(line) - eqPos - 1));
+
+    if section = 'paths' then
+    begin
+      if key = 'workspacedir' then
+        Result.WorkspaceDir := ExpandHomePath(val)
+      else if key = 'bininstalldir' then
+        Result.BinInstallDir := ExpandHomePath(val);
+    end
+    else if section = 'source' then
+    begin
+      if key = 'repourl' then
+        Result.RepoUrl := val
+      else if key = 'branch' then
+        Result.Branch := val
+      else if key = 'targetref' then
+        Result.TargetRef := val
+      else if key = 'seedreleasetag' then
+        Result.SeedReleaseTag := val;
+    end
+    else if section = 'state' then
+    begin
+      if key = 'lastbuiltsha' then
+        Result.LastBuiltSha := val;
+    end
+    else if section = 'options' then
+    begin
+      if key = 'fastdirectfirst' then
+        Result.FastDirectFirst := ParseIniBool(val, Result.FastDirectFirst)
+      else if key = 'verifyfixpoint' then
+        Result.VerifyFixpoint := ParseIniBool(val, Result.VerifyFixpoint)
+      else if key = 'installsymlinks' then
+        Result.InstallSymlinks := ParseIniBool(val, Result.InstallSymlinks)
+      else if key = 'pasbuildbuildcompiler' then
+        Result.PasbuildBuildCompiler := ParseIniBool(val, Result.PasbuildBuildCompiler);
+    end;
+  end;
+end;
+
+function FormatIniBool(AVal: Boolean): string;
+begin
+  if AVal then
+    Result := '1'
+  else
+    Result := '0';
 end;
 
 procedure SaveUpdaterConfig(const AConfig: TUpdaterConfig; const AIniPath: string);
 var
   path, dirPath: string;
-  ini: TIniFile;
+  sb: TStringBuilder;
 begin
   path := AIniPath;
   if path = '' then
@@ -183,22 +276,24 @@ begin
   if (dirPath <> '') and (not DirectoryExists(dirPath)) then
     ForceDirectories(dirPath);
 
-  ini := TIniFile.Create(path);
-  try
-    ini.WriteString('Paths', 'WorkspaceDir', AConfig.WorkspaceDir);
-    ini.WriteString('Paths', 'BinInstallDir', AConfig.BinInstallDir);
-    ini.WriteString('Source', 'RepoUrl', AConfig.RepoUrl);
-    ini.WriteString('Source', 'Branch', AConfig.Branch);
-    ini.WriteString('Source', 'TargetRef', AConfig.TargetRef);
-    ini.WriteString('Source', 'SeedReleaseTag', AConfig.SeedReleaseTag);
-    ini.WriteString('State', 'LastBuiltSha', AConfig.LastBuiltSha);
-    ini.WriteBool('Options', 'FastDirectFirst', AConfig.FastDirectFirst);
-    ini.WriteBool('Options', 'VerifyFixpoint', AConfig.VerifyFixpoint);
-    ini.WriteBool('Options', 'InstallSymlinks', AConfig.InstallSymlinks);
-    ini.WriteBool('Options', 'PasbuildBuildCompiler', AConfig.PasbuildBuildCompiler);
-  finally
-    ini.Free();
-  end;
+  sb := TStringBuilder.Create();
+  sb.Append('[Paths]' + LineEnding);
+  sb.Append('WorkspaceDir=' + AConfig.WorkspaceDir + LineEnding);
+  sb.Append('BinInstallDir=' + AConfig.BinInstallDir + LineEnding);
+  sb.Append(LineEnding + '[Source]' + LineEnding);
+  sb.Append('RepoUrl=' + AConfig.RepoUrl + LineEnding);
+  sb.Append('Branch=' + AConfig.Branch + LineEnding);
+  sb.Append('TargetRef=' + AConfig.TargetRef + LineEnding);
+  sb.Append('SeedReleaseTag=' + AConfig.SeedReleaseTag + LineEnding);
+  sb.Append(LineEnding + '[State]' + LineEnding);
+  sb.Append('LastBuiltSha=' + AConfig.LastBuiltSha + LineEnding);
+  sb.Append(LineEnding + '[Options]' + LineEnding);
+  sb.Append('FastDirectFirst=' + FormatIniBool(AConfig.FastDirectFirst) + LineEnding);
+  sb.Append('VerifyFixpoint=' + FormatIniBool(AConfig.VerifyFixpoint) + LineEnding);
+  sb.Append('InstallSymlinks=' + FormatIniBool(AConfig.InstallSymlinks) + LineEnding);
+  sb.Append('PasbuildBuildCompiler=' + FormatIniBool(AConfig.PasbuildBuildCompiler) + LineEnding);
+
+  FtWriteTextFile(path, sb.ToString());
 end;
 
 function ValidateUpdaterConfig(const AConfig: TUpdaterConfig; out AError: string): Boolean;
@@ -251,23 +346,35 @@ begin
   baseVer := Trim(ACompilerVersion);
   if baseVer = '' then Exit('v0.0.0-pre');
   if (Length(baseVer) > Length(SnapshotSuffix)) and
-     SameText(Copy(baseVer, Length(baseVer) - Length(SnapshotSuffix) + 1, Length(SnapshotSuffix)), SnapshotSuffix) then
-    Delete(baseVer, Length(baseVer) - Length(SnapshotSuffix) + 1, Length(SnapshotSuffix));
-  if (baseVer[1] <> 'v') and (baseVer[1] <> 'V') then
+     SameText(Copy(baseVer, Length(baseVer) - Length(SnapshotSuffix), Length(SnapshotSuffix)), SnapshotSuffix) then
+    Delete(baseVer, Length(baseVer) - Length(SnapshotSuffix), Length(SnapshotSuffix));
+  if (Length(baseVer) > 0) and (baseVer[0] <> Ord('v')) and (baseVer[0] <> Ord('V')) then
     baseVer := 'v' + baseVer;
   if (Length(baseVer) <= Length(PreSuffix)) or
-     (not SameText(Copy(baseVer, Length(baseVer) - Length(PreSuffix) + 1, Length(PreSuffix)), PreSuffix)) then
+     (not SameText(Copy(baseVer, Length(baseVer) - Length(PreSuffix), Length(PreSuffix)), PreSuffix)) then
     baseVer := baseVer + PreSuffix;
   Result := baseVer;
 end;
 
+function JsonGetStringDef(AObj: TJSONObject; const AKey, ADefault: string): string;
+var
+  d: TJSONData;
+begin
+  if AObj = nil then Exit(ADefault);
+  d := AObj.Find(AKey);
+  if (d <> nil) and (not d.IsNull()) then
+    Result := d.AsString
+  else
+    Result := ADefault;
+end;
+
 function ParseGitHubReleaseJson(const AJson, AArchSuffix: string): TRemoteReleaseInfo;
 var
-  rootData: TJSONData;
+  rootData, d: TJSONData;
   rootObj, assetObj: TJSONObject;
   assetsArr: TJSONArray;
   expectedName, assetName, dlUrl, msg: string;
-  i: Integer;
+  i: Int32;
 begin
   Result.Valid := False;
   Result.TagName := '';
@@ -300,8 +407,8 @@ begin
     end;
 
     rootObj := TJSONObject(rootData);
-    msg := rootObj.Get('message', '');
-    Result.TagName := rootObj.Get('tag_name', '');
+    msg := JsonGetStringDef(rootObj, 'message', '');
+    Result.TagName := JsonGetStringDef(rootObj, 'tag_name', '');
     if Result.TagName = '' then
     begin
       if msg <> '' then
@@ -311,26 +418,31 @@ begin
       Exit;
     end;
 
-    Result.PublishedAt := rootObj.Get('published_at', '');
+    Result.PublishedAt := JsonGetStringDef(rootObj, 'published_at', '');
     expectedName := ExpectedReleaseTarballName(Result.TagName, AArchSuffix);
 
-    assetsArr := rootObj.Get('assets', TJSONArray(nil));
+    d := rootObj.Find('assets');
+    if (d <> nil) and (d is TJSONArray) then
+      assetsArr := TJSONArray(d)
+    else
+      assetsArr := nil;
+
     if assetsArr <> nil then
     begin
       for i := 0 to assetsArr.Count - 1 do
       begin
         if not (assetsArr.Items[i] is TJSONObject) then Continue;
         assetObj := TJSONObject(assetsArr.Items[i]);
-        assetName := assetObj.Get('name', '');
-        dlUrl := assetObj.Get('browser_download_url', '');
+        assetName := JsonGetStringDef(assetObj, 'name', '');
+        dlUrl := JsonGetStringDef(assetObj, 'browser_download_url', '');
         if SameText(assetName, expectedName) and (dlUrl <> '') then
         begin
           Result.TarballUrl := dlUrl;
           Break;
         end;
         if (Result.TarballUrl = '') and
-           (Pos(AArchSuffix, assetName) > 0) and
-           (Pos('.tar.gz', assetName) > 0) and
+           (Pos(AArchSuffix, assetName) >= 0) and
+           (Pos('.tar.gz', assetName) >= 0) and
            (dlUrl <> '') then
           Result.TarballUrl := dlUrl;
       end;
@@ -342,54 +454,48 @@ begin
 
     Result.Valid := True;
   finally
-    if rootData <> nil then
-      rootData.Free();
+    rootData := nil;
   end;
 end;
 
 function ParseGitLsRemoteSha(const AOutput, ABranch: string): string;
 var
-  sl: TStringList;
-  i, tabPos: Integer;
+  lines: TList<string>;
+  i, tabPos: Int32;
   line, shaPart, refPart, wantRef: string;
 begin
   Result := '';
   if Trim(AOutput) = '' then Exit;
   wantRef := 'refs/heads/' + Trim(ABranch);
 
-  sl := TStringList.Create();
-  try
-    sl.Text := AOutput;
-    for i := 0 to sl.Count - 1 do
-    begin
-      line := Trim(sl[i]);
-      if line = '' then Continue;
-      tabPos := Pos(#9, line);
-      if tabPos <= 0 then
-        tabPos := Pos(' ', line);
-      if tabPos <= 1 then Continue;
+  lines := SplitLines(AOutput);
+  for i := 0 to lines.Count - 1 do
+  begin
+    line := Trim(lines[i]);
+    if line = '' then Continue;
+    tabPos := Pos(#9, line);
+    if tabPos < 0 then
+      tabPos := Pos(' ', line);
+    if tabPos <= 0 then Continue;
 
-      shaPart := Trim(Copy(line, 1, tabPos - 1));
-      refPart := Trim(Copy(line, tabPos + 1, Length(line)));
-      if (refPart = wantRef) or ((ABranch = '') and (refPart = 'HEAD')) then
-        Exit(shaPart);
-    end;
-    if sl.Count > 0 then
-    begin
-      line := Trim(sl[0]);
-      tabPos := Pos(#9, line);
-      if tabPos > 1 then
-        Result := Trim(Copy(line, 1, tabPos - 1));
-    end;
-  finally
-    sl.Free();
+    shaPart := Trim(Copy(line, 0, tabPos));
+    refPart := Trim(Copy(line, tabPos + 1, Length(line) - tabPos - 1));
+    if (refPart = wantRef) or ((ABranch = '') and (refPart = 'HEAD')) then
+      Exit(shaPart);
+  end;
+  if lines.Count > 0 then
+  begin
+    line := Trim(lines[0]);
+    tabPos := Pos(#9, line);
+    if tabPos > 0 then
+      Result := Trim(Copy(line, 0, tabPos));
   end;
 end;
 
-function ParseBootstrapProgressLine(const ALine: string; out AStepIdx, AStepTotal: Integer; out AStepDesc: string): Boolean;
+function ParseBootstrapProgressLine(const ALine: string; out AStepIdx, AStepTotal: Int32; out AStepDesc: string): Boolean;
 var
   s, inner: string;
-  closeBrk, slashPos: Integer;
+  closeBrk, slashPos: Int32;
 begin
   Result := False;
   AStepIdx := 0;
@@ -397,19 +503,19 @@ begin
   AStepDesc := '';
 
   s := TrimLeft(ALine);
-  if (s = '') or (s[1] <> '[') then Exit;
+  if (s = '') or (s[0] <> Ord('[')) then Exit;
   closeBrk := Pos(']', s);
-  if closeBrk <= 3 then Exit;
+  if closeBrk < 4 then Exit;
 
-  inner := Copy(s, 2, closeBrk - 2);
+  inner := Copy(s, 1, closeBrk - 1);
   slashPos := Pos('/', inner);
-  if slashPos <= 1 then Exit;
+  if slashPos <= 0 then Exit;
 
-  if not TryStrToInt(Copy(inner, 1, slashPos - 1), AStepIdx) then Exit;
-  if not TryStrToInt(Copy(inner, slashPos + 1, Length(inner)), AStepTotal) then Exit;
+  if not TryStrToInt(Copy(inner, 0, slashPos), AStepIdx) then Exit;
+  if not TryStrToInt(Copy(inner, slashPos + 1, Length(inner) - slashPos - 1), AStepTotal) then Exit;
   if (AStepIdx <= 0) or (AStepTotal <= 0) then Exit;
 
-  AStepDesc := Trim(Copy(s, closeBrk + 1, Length(s)));
+  AStepDesc := Trim(Copy(s, closeBrk + 1, Length(s) - closeBrk - 1));
   Result := True;
 end;
 
@@ -418,24 +524,24 @@ const
   Prefix = 'Installed: ';
 var
   s, rest: string;
-  pVer, pEnd: Integer;
+  pVer, pEnd: Int32;
 begin
   Result := False;
   ABinPath := '';
   AVersion := '';
 
   s := Trim(ALine);
-  if Copy(s, 1, Length(Prefix)) <> Prefix then Exit;
-  rest := Trim(Copy(s, Length(Prefix) + 1, Length(s)));
+  if (Length(s) < Length(Prefix)) or (Copy(s, 0, Length(Prefix)) <> Prefix) then Exit;
+  rest := Trim(Copy(s, Length(Prefix), Length(s) - Length(Prefix)));
 
   pVer := Pos('[version ', rest);
-  if pVer > 0 then
+  if pVer >= 0 then
   begin
-    ABinPath := Trim(Copy(rest, 1, pVer - 1));
-    rest := Copy(rest, pVer + 9, Length(rest));
+    ABinPath := Trim(Copy(rest, 0, pVer));
+    rest := Copy(rest, pVer + 9, Length(rest) - pVer - 9);
     pEnd := Pos(']', rest);
-    if pEnd > 0 then
-      AVersion := Trim(Copy(rest, 1, pEnd - 1));
+    if pEnd >= 0 then
+      AVersion := Trim(Copy(rest, 0, pEnd));
   end
   else
     ABinPath := Trim(rest);
@@ -476,68 +582,58 @@ function CompareFilesByteIdentical(const APathA, APathB: string; out AByteSize: 
 const
   ChunkSize = 65536;
 var
-  fsA, fsB: TFileStream;
+  fsA, fsB: TFileInputStream;
   bufA, bufB: array[0..ChunkSize - 1] of Byte;
-  readA, readB: LongInt;
+  readA, readB, i: Int32;
+  totalRead, sizeA, sizeB: Int64;
 begin
   Result := False;
   AByteSize := 0;
   if (not FileExists(APathA)) or (not FileExists(APathB)) then Exit(False);
 
-  fsA := TFileStream.Create(APathA, fmOpenRead or fmShareDenyWrite);
+  fsA := TFileInputStream.Create(APathA);
   try
-    fsB := TFileStream.Create(APathB, fmOpenRead or fmShareDenyWrite);
+    fsB := TFileInputStream.Create(APathB);
     try
-      if fsA.Size <> fsB.Size then Exit(False);
-      AByteSize := fsA.Size;
-      while fsA.Position < fsA.Size do
+      sizeA := fsA.Size();
+      sizeB := fsB.Size();
+      if sizeA <> sizeB then Exit(False);
+      AByteSize := sizeA;
+      totalRead := 0;
+      while totalRead < sizeA do
       begin
-        readA := fsA.Read(bufA[0], ChunkSize);
-        readB := fsB.Read(bufB[0], ChunkSize);
-        if (readA <> readB) or (CompareByte(bufA[0], bufB[0], readA) <> 0) then
-          Exit(False);
+        readA := fsA.Read(@bufA[0], ChunkSize);
+        readB := fsB.Read(@bufB[0], ChunkSize);
+        if readA <> readB then Exit(False);
+        if readA <= 0 then Break;
+        for i := 0 to readA - 1 do
+          if bufA[i] <> bufB[i] then
+            Exit(False);
+        totalRead := totalRead + readA;
       end;
-      Result := True;
+      Result := totalRead = sizeA;
     finally
-      fsB.Free();
+      fsB.Close();
+      fsB := nil;
     end;
   finally
-    fsA.Free();
+    fsA.Close();
+    fsA := nil;
   end;
 end;
 
 function DeleteDirectoryRecursive(const ADir: string): Boolean;
 var
-  cleanDir, fullPath: string;
-  sr: TSearchRec;
+  cleanDir: string;
 begin
   Result := True;
   cleanDir := ExcludeTrailingPathDelimiter(ADir);
   if (cleanDir = '') or (not DirectoryExists(cleanDir)) then Exit(True);
-
-  if FindFirst(cleanDir + '/*', faAnyFile or faSymLink, sr) = 0 then
-  begin
-    try
-      repeat
-        if (sr.Name = '.') or (sr.Name = '..') then Continue;
-        fullPath := cleanDir + '/' + sr.Name;
-        if ((sr.Attr and faDirectory) <> 0) and ((sr.Attr and faSymLink) = 0) then
-        begin
-          if not DeleteDirectoryRecursive(fullPath) then
-            Result := False;
-        end
-        else
-        begin
-          if not DeleteFile(fullPath) then
-            Result := False;
-        end;
-      until FindNext(sr) <> 0;
-    finally
-      FindClose(sr);
-    end;
-  end;
-  if not RemoveDir(cleanDir) then
+  try
+    DeleteTree(cleanDir);
+  except
     Result := False;
+  end;
 end;
 
 end.

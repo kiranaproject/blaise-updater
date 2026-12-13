@@ -3,8 +3,6 @@
 
 unit BlaiseUpdater.Styles;
 
-{$mode objfpc}{$H+}
-
 interface
 
 procedure ApplyBlaiseUpdaterStyles();

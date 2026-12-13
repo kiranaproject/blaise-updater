@@ -3,12 +3,12 @@
 
 unit BlaiseUpdater.Worker;
 
-{$mode objfpc}{$H+}
-
 interface
 
 uses
-  Classes, SysUtils, BaseUnix, SyncObjs, Process,
+  Classes, SysUtils, Math, StrUtils, Generics.Collections,
+  IO.Files, IO.Process,
+  Floria.Toolkit.Types,
   BlaiseUpdater.Model;
 
 type
@@ -25,7 +25,7 @@ type
     Kind     : TUpdaterEventKind;
     Text     : string;
     Phase    : TUpdaterPhase;
-    Progress : Double;
+    Progress : Float64;
     Success  : Boolean;
     Status   : TLocalBlaiseStatus;
   end;
@@ -38,18 +38,18 @@ type
     FProcessLock   : TCriticalSection;
     FEvents        : TUpdaterEventArray;
     FAbortRequested: Boolean;
-    FActiveProcess : TProcess;
+    FActiveProcess : TSubprocess;
   protected
     procedure PushEvent(const AEv: TUpdaterEvent);
     procedure EmitLog(const ALine: string);
-    procedure EmitPhase(APhase: TUpdaterPhase; AProgress: Double = -1.0);
-    procedure EmitProgress(AProgress: Double);
+    procedure EmitPhase(APhase: TUpdaterPhase; AProgress: Float64 = -1.0);
+    procedure EmitProgress(AProgress: Float64);
     procedure EmitBuiltCommit(const ASha: string);
     function  IsAbortRequested(): Boolean;
     function  RunStreamingCommand(const AExecutable: string; const AParams: array of string;
-      const ACwd: string; const AExtraEnv: string = ''): Integer;
+      const ACwd: string; const AExtraEnv: string = ''): Int32;
     function  RunCaptureWithEnv(const AExecutable: string; const AParams: array of string;
-      const ACwd, AExtraEnv: string; out AOutput: string): Integer;
+      const ACwd, AExtraEnv: string; out AOutput: string): Int32;
   public
     constructor Create();
     destructor Destroy(); override;
@@ -98,114 +98,109 @@ function DeriveGitHubApiLatestReleaseUrl(const ARepoUrl: string): string;
 function FindPasbuildExecutable(): string;
 function ReadCompilerVersionFromSource(const AWorkspaceDir: string): string;
 function RunCaptureCommand(const AExecutable: string; const AParams: array of string;
-  const ACwd: string; out AOutput: string): Integer;
+  const ACwd: string; out AOutput: string): Int32;
 
 implementation
 
-uses
-  Math;
+function libc_getpid(): Int32; external name 'getpid';
 
-function CompareSemVerTags(const AA, AB: string): Integer;
+procedure ClearUpdaterEvent(out AEv: TUpdaterEvent);
+begin
+  AEv.Kind := ueLog;
+  AEv.Text := '';
+  AEv.Phase := upIdle;
+  AEv.Progress := 0.0;
+  AEv.Success := False;
+  ClearLocalBlaiseStatus(AEv.Status);
+end;
+
+procedure ConfigureSubprocess(AProc: TSubprocess; const AParams: array of string;
+  const ACwd, AExtraEnv: string);
+var
+  i, eqPos: Int32;
+  envKey, envVal: string;
+begin
+  for i := Low(AParams) to High(AParams) do
+    AProc.Args.Add(AParams[i]);
+  if (ACwd <> '') and DirectoryExists(ACwd) then
+    AProc.WorkingDirectory := ACwd;
+  if AExtraEnv <> '' then
+  begin
+    eqPos := Pos('=', AExtraEnv);
+    if eqPos > 0 then
+    begin
+      envKey := Copy(AExtraEnv, 0, eqPos);
+      envVal := Copy(AExtraEnv, eqPos + 1, Length(AExtraEnv) - eqPos - 1);
+      AProc.Environment[envKey] := envVal;
+    end;
+  end;
+end;
+
+function CompareSemVerTags(const AA, AB: string): Int32;
 var
   sa, sb: string;
-  pa, pb: TStringList;
-  i, na, nb, maxParts: Integer;
+  pa, pb: TList<string>;
+  i, na, nb, maxParts, dashPos: Int32;
   aPre, bPre: Boolean;
 begin
   sa := Trim(AA);
   sb := Trim(AB);
-  if (sa <> '') and ((sa[1] = 'v') or (sa[1] = 'V')) then
-    Delete(sa, 1, 1);
-  if (sb <> '') and ((sb[1] = 'v') or (sb[1] = 'V')) then
-    Delete(sb, 1, 1);
+  if (Length(sa) > 0) and ((sa[0] = Ord('v')) or (sa[0] = Ord('V'))) then
+    Delete(sa, 0, 1);
+  if (Length(sb) > 0) and ((sb[0] = Ord('v')) or (sb[0] = Ord('V'))) then
+    Delete(sb, 0, 1);
 
-  aPre := Pos('-', sa) > 0;
-  bPre := Pos('-', sb) > 0;
-  if aPre then sa := Copy(sa, 1, Pos('-', sa) - 1);
-  if bPre then sb := Copy(sb, 1, Pos('-', sb) - 1);
+  dashPos := Pos('-', sa);
+  aPre := dashPos >= 0;
+  if aPre then sa := Copy(sa, 0, dashPos);
 
-  pa := TStringList.Create();
-  pb := TStringList.Create();
-  try
-    pa.Delimiter := '.';
-    pa.StrictDelimiter := True;
-    pa.DelimitedText := sa;
+  dashPos := Pos('-', sb);
+  bPre := dashPos >= 0;
+  if bPre then sb := Copy(sb, 0, dashPos);
 
-    pb.Delimiter := '.';
-    pb.StrictDelimiter := True;
-    pb.DelimitedText := sb;
+  pa := SplitChar(sa, Ord('.'));
+  pb := SplitChar(sb, Ord('.'));
 
-    maxParts := Max(pa.Count, pb.Count);
-    for i := 0 to maxParts - 1 do
+  maxParts := Max(pa.Count, pb.Count);
+  for i := 0 to maxParts - 1 do
+  begin
+    if (i < pa.Count) and TryStrToInt(pa[i], na) then else na := 0;
+    if (i < pb.Count) and TryStrToInt(pb[i], nb) then else nb := 0;
+    if na <> nb then
     begin
-      if (i < pa.Count) and TryStrToInt(pa[i], na) then else na := 0;
-      if (i < pb.Count) and TryStrToInt(pb[i], nb) then else nb := 0;
-      if na <> nb then
-      begin
-        if na < nb then Exit(-1) else Exit(1);
-      end;
+      if na < nb then Exit(-1) else Exit(1);
     end;
-
-    if aPre <> bPre then
-    begin
-      if aPre then Exit(-1) else Exit(1);
-    end;
-    Result := 0;
-  finally
-    pa.Free();
-    pb.Free();
   end;
+
+  if aPre <> bPre then
+  begin
+    if aPre then Exit(-1) else Exit(1);
+  end;
+  Result := 0;
 end;
 
 function RunCaptureCommand(const AExecutable: string; const AParams: array of string;
-  const ACwd: string; out AOutput: string): Integer;
+  const ACwd: string; out AOutput: string): Int32;
 var
-  proc: TProcess;
-  buf: array[0..4095] of Byte;
-  n: LongInt;
-  ms: TMemoryStream;
-  i: Integer;
+  proc: TSubprocess;
+  outChunk, errChunk: string;
+  sb: TStringBuilder;
 begin
   Result := -1;
   AOutput := '';
-  proc := TProcess.Create(nil);
-  ms := TMemoryStream.Create();
+  proc := TSubprocess.Create(AExecutable);
+  sb := TStringBuilder.Create();
   try
-    proc.Executable := AExecutable;
-    for i := Low(AParams) to High(AParams) do
-      proc.Parameters.Add(AParams[i]);
-    if (ACwd <> '') and DirectoryExists(ACwd) then
-      proc.CurrentDirectory := ACwd;
-    proc.Options := [poUsePipes, poStderrToOutPut];
-    proc.ShowWindow := swoHide;
+    ConfigureSubprocess(proc, AParams, ACwd, '');
     try
-      proc.Execute();
-      while proc.Running do
+      proc.Start();
+      while proc.Read(25, outChunk, errChunk) do
       begin
-        n := proc.Output.NumBytesAvailable;
-        if n > 0 then
-        begin
-          if n > SizeOf(buf) then n := SizeOf(buf);
-          n := proc.Output.Read(buf[0], n);
-          if n > 0 then
-            ms.WriteBuffer(buf[0], n);
-        end
-        else
-          Sleep(10);
+        if outChunk <> '' then sb.Append(outChunk);
+        if errChunk <> '' then sb.Append(errChunk);
       end;
-      repeat
-        n := proc.Output.Read(buf[0], SizeOf(buf));
-        if n > 0 then
-          ms.WriteBuffer(buf[0], n);
-      until n <= 0;
-      proc.WaitOnExit();
-      Result := proc.ExitStatus;
-      if ms.Size > 0 then
-      begin
-        SetLength(AOutput, ms.Size);
-        ms.Position := 0;
-        ms.ReadBuffer(AOutput[1], ms.Size);
-      end;
+      Result := proc.WaitForExit();
+      AOutput := sb.ToString();
     except
       on E: Exception do
       begin
@@ -214,41 +209,32 @@ begin
       end;
     end;
   finally
-    ms.Free();
-    proc.Free();
+    proc := nil;
   end;
 end;
 
 function IsExecutableFile(const APath: string): Boolean;
 begin
-  Result := (APath <> '') and FileExists(APath) and (not DirectoryExists(APath)) and
-            (fpAccess(PChar(APath), X_OK) = 0);
+  Result := (APath <> '') and (GetFileKind(APath, True) = fkFile) and IsExecutable(APath);
 end;
 
 function FindPasbuildExecutable(): string;
 var
   pathEnv, candidate, homeDir: string;
-  parts: TStringList;
-  i: Integer;
+  parts: TList<string>;
+  i: Int32;
 begin
   Result := '';
   pathEnv := GetEnvironmentVariable('PATH');
   if pathEnv <> '' then
   begin
-    parts := TStringList.Create();
-    try
-      parts.Delimiter := ':';
-      parts.StrictDelimiter := True;
-      parts.DelimitedText := pathEnv;
-      for i := 0 to parts.Count - 1 do
-      begin
-        if Trim(parts[i]) = '' then Continue;
-        candidate := IncludeTrailingPathDelimiter(parts[i]) + 'pasbuild';
-        if IsExecutableFile(candidate) then
-          Exit(candidate);
-      end;
-    finally
-      parts.Free();
+    parts := SplitChar(pathEnv, Ord(':'));
+    for i := 0 to parts.Count - 1 do
+    begin
+      if Trim(parts[i]) = '' then Continue;
+      candidate := IncludeTrailingPathDelimiter(parts[i]) + 'pasbuild';
+      if IsExecutableFile(candidate) then
+        Exit(candidate);
     end;
   end;
 
@@ -263,23 +249,23 @@ end;
 function DeriveGitHubApiLatestReleaseUrl(const ARepoUrl: string): string;
 var
   s, ownerRepo: string;
-  p: Integer;
+  p: Int32;
 begin
   s := Trim(ARepoUrl);
-  if (Length(s) > 4) and SameText(Copy(s, Length(s) - 3, 4), '.git') then
-    Delete(s, Length(s) - 3, 4);
-  if (s <> '') and (s[Length(s)] = '/') then
-    Delete(s, Length(s), 1);
+  if (Length(s) > 4) and SameText(Copy(s, Length(s) - 4, 4), '.git') then
+    Delete(s, Length(s) - 4, 4);
+  if (s <> '') and (s[Length(s) - 1] = Ord('/')) then
+    Delete(s, Length(s) - 1, 1);
 
   ownerRepo := 'graemeg/blaise';
   p := Pos('github.com/', s);
-  if p > 0 then
-    ownerRepo := Copy(s, p + 11, Length(s))
+  if p >= 0 then
+    ownerRepo := Copy(s, p + 11, Length(s) - p - 11)
   else
   begin
     p := Pos('github.com:', s);
-    if p > 0 then
-      ownerRepo := Copy(s, p + 11, Length(s));
+    if p >= 0 then
+      ownerRepo := Copy(s, p + 11, Length(s) - p - 11);
   end;
 
   Result := 'https://api.github.com/repos/' + ownerRepo + '/releases/latest';
@@ -287,43 +273,44 @@ end;
 
 function ReadCompilerVersionFromSource(const AWorkspaceDir: string): string;
 var
-  pasPath: string;
-  sl: TStringList;
-  i, p, q: Integer;
-  line: string;
+  pasPath, content, line: string;
+  lines: TList<string>;
+  i, p, q: Int32;
 begin
   Result := '';
   pasPath := IncludeTrailingPathDelimiter(AWorkspaceDir) + 'compiler/src/main/pascal/Blaise.pas';
   if not FileExists(pasPath) then Exit;
 
-  sl := TStringList.Create();
   try
-    sl.LoadFromFile(pasPath);
-    for i := 0 to Min(sl.Count - 1, 140) do
+    content := FtReadTextFile(pasPath);
+  except
+    Exit;
+  end;
+
+  lines := SplitLines(content);
+  for i := 0 to Min(lines.Count - 1, 140) do
+  begin
+    line := Trim(lines[i]);
+    p := Pos('Version = ''', line);
+    if p >= 0 then
     begin
-      line := Trim(sl[i]);
-      p := Pos('Version = ''', line);
-      if p > 0 then
-      begin
-        line := Copy(line, p + 11, Length(line));
-        q := Pos('''', line);
-        if q > 0 then
-          Exit(Copy(line, 1, q - 1));
-      end;
+      line := Copy(line, p + 11, Length(line) - p - 11);
+      q := Pos('''', line);
+      if q >= 0 then
+        Exit(Copy(line, 0, q));
     end;
-  finally
-    sl.Free();
   end;
 end;
 
 function InspectLocalStatus(const AConfig: TUpdaterConfig): TLocalBlaiseStatus;
 var
   ws, relDir, binPath, outStr, tag: string;
-  sr: TSearchRec;
-  tagsList: TStringList;
-  i, barPos: Integer;
+  entries: TList<TDirEntry>;
+  tagsList: TList<string>;
+  i, barPos: Int32;
+  isDir: Boolean;
 begin
-  FillChar(Result, SizeOf(Result), 0);
+  ClearLocalBlaiseStatus(Result);
   Result.BehindCount := -1;
   ws := ExcludeTrailingPathDelimiter(ExpandHomePath(AConfig.WorkspaceDir));
   Result.WorkspaceExists := (ws <> '') and DirectoryExists(ws);
@@ -340,10 +327,10 @@ begin
     begin
       outStr := Trim(outStr);
       barPos := Pos('|', outStr);
-      if barPos > 0 then
+      if barPos >= 0 then
       begin
-        Result.LocalCommitShort := Copy(outStr, 1, barPos - 1);
-        Result.LocalCommitSubject := Copy(outStr, barPos + 1, Length(outStr));
+        Result.LocalCommitShort := Copy(outStr, 0, barPos);
+        Result.LocalCommitSubject := Copy(outStr, barPos + 1, Length(outStr) - barPos - 1);
       end
       else
         Result.LocalCommitShort := outStr;
@@ -352,46 +339,46 @@ begin
       Result.LocalDescribeTag := Trim(outStr);
   end;
 
-  tagsList := TStringList.Create();
-  try
-    relDir := ws + '/releases';
-    if DirectoryExists(relDir) then
-    begin
-      if FindFirst(relDir + '/v*', faDirectory, sr) = 0 then
+  tagsList := TList<string>.Create();
+  relDir := ws + '/releases';
+  if DirectoryExists(relDir) then
+  begin
+    try
+      entries := ListDirectory(relDir);
+      for i := 0 to entries.Count - 1 do
       begin
-        try
-          repeat
-            if (sr.Attr and faDirectory) <> 0 then
-            begin
-              binPath := relDir + '/' + sr.Name + '/blaise';
-              if IsExecutableFile(binPath) then
-                tagsList.Add(sr.Name);
-            end;
-          until FindNext(sr) <> 0;
-        finally
-          FindClose(sr);
+        if (Length(entries[i].Name) = 0) or (entries[i].Name[0] <> Ord('v')) then
+          Continue;
+        isDir := (entries[i].Kind = fkDirectory) or
+          ((entries[i].Kind = fkSymlink) and (GetFileKind(relDir + '/' + entries[i].Name, True) = fkDirectory));
+        if isDir then
+        begin
+          binPath := relDir + '/' + entries[i].Name + '/blaise';
+          if IsExecutableFile(binPath) then
+            tagsList.Add(entries[i].Name);
         end;
       end;
+    except
+      // Ignore unreadable releases directory
     end;
+  end;
 
-    for i := 0 to tagsList.Count - 1 do
+  for i := 0 to tagsList.Count - 1 do
+  begin
+    tag := tagsList[i];
+    if Pos('-pre', tag) >= 0 then
     begin
-      tag := tagsList[i];
-      if Pos('-pre', tag) > 0 then
-      begin
-        if (Result.LatestPreTag = '') or (CompareSemVerTags(tag, Result.LatestPreTag) > 0) then
-          Result.LatestPreTag := tag;
-      end
-      else
-      begin
-        if (Result.LatestLocalReleaseTag = '') or (CompareSemVerTags(tag, Result.LatestLocalReleaseTag) > 0) then
-          Result.LatestLocalReleaseTag := tag;
-      end;
+      if (Result.LatestPreTag = '') or (CompareSemVerTags(tag, Result.LatestPreTag) > 0) then
+        Result.LatestPreTag := tag;
+    end
+    else
+    begin
+      if (Result.LatestLocalReleaseTag = '') or (CompareSemVerTags(tag, Result.LatestLocalReleaseTag) > 0) then
+        Result.LatestLocalReleaseTag := tag;
     end;
-    if tagsList.Count > 0 then
-      Result.AvailableSeedTags := tagsList.CommaText;
-  finally
-    tagsList.Free();
+    if Result.AvailableSeedTags <> '' then
+      Result.AvailableSeedTags := Result.AvailableSeedTags + ',';
+    Result.AvailableSeedTags := Result.AvailableSeedTags + tag;
   end;
 
   if IsExecutableFile(ws + '/compiler/target/blaise') then
@@ -414,28 +401,18 @@ begin
 end;
 
 procedure CopyBinaryWithMode(const ASrc, ADst: string; AOverwrite: Boolean);
-var
-  ms: TMemoryStream;
 begin
   if not FileExists(ASrc) then Exit;
   if (not AOverwrite) and FileExists(ADst) then Exit;
-  if FileExists(ADst) then
-    DeleteFile(ADst);
-  ms := TMemoryStream.Create();
-  try
-    ms.LoadFromFile(ASrc);
-    ms.SaveToFile(ADst);
-    fpChmod(PChar(ADst), &755);
-  finally
-    ms.Free();
-  end;
+  CopyFile(ASrc, ADst, True);
+  SetPermissions(ADst, $1ED);
 end;
 
 procedure EnsureSymlink(const ATarget, ALinkPath: string);
 begin
-  if FileExists(ALinkPath) or (fpReadLink(ALinkPath) <> '') then
+  if GetFileKind(ALinkPath, False) <> fkNone then
     DeleteFile(ALinkPath);
-  fpSymlink(PChar(ATarget), PChar(ALinkPath));
+  CreateSymlink(ATarget, ALinkPath);
 end;
 
 { TUpdaterThreadBase }
@@ -456,14 +433,14 @@ begin
   RequestAbort();
   if not Finished then
     WaitFor();
-  FProcessLock.Free();
-  FQueueLock.Free();
+  FProcessLock := nil;
+  FQueueLock := nil;
   inherited Destroy();
 end;
 
 procedure TUpdaterThreadBase.PushEvent(const AEv: TUpdaterEvent);
 var
-  n: Integer;
+  n: Int32;
 begin
   FQueueLock.Enter();
   try
@@ -479,17 +456,17 @@ procedure TUpdaterThreadBase.EmitLog(const ALine: string);
 var
   ev: TUpdaterEvent;
 begin
-  FillChar(ev, SizeOf(ev), 0);
+  ClearUpdaterEvent(ev);
   ev.Kind := ueLog;
   ev.Text := ALine;
   PushEvent(ev);
 end;
 
-procedure TUpdaterThreadBase.EmitPhase(APhase: TUpdaterPhase; AProgress: Double);
+procedure TUpdaterThreadBase.EmitPhase(APhase: TUpdaterPhase; AProgress: Float64);
 var
   ev: TUpdaterEvent;
 begin
-  FillChar(ev, SizeOf(ev), 0);
+  ClearUpdaterEvent(ev);
   ev.Kind := uePhase;
   ev.Phase := APhase;
   ev.Progress := AProgress;
@@ -497,11 +474,11 @@ begin
   PushEvent(ev);
 end;
 
-procedure TUpdaterThreadBase.EmitProgress(AProgress: Double);
+procedure TUpdaterThreadBase.EmitProgress(AProgress: Float64);
 var
   ev: TUpdaterEvent;
 begin
-  FillChar(ev, SizeOf(ev), 0);
+  ClearUpdaterEvent(ev);
   ev.Kind := ueProgress;
   ev.Progress := AProgress;
   PushEvent(ev);
@@ -511,7 +488,7 @@ procedure TUpdaterThreadBase.EmitBuiltCommit(const ASha: string);
 var
   ev: TUpdaterEvent;
 begin
-  FillChar(ev, SizeOf(ev), 0);
+  ClearUpdaterEvent(ev);
   ev.Kind := ueBuiltCommit;
   ev.Text := ASha;
   PushEvent(ev);
@@ -523,17 +500,17 @@ begin
 end;
 
 procedure TUpdaterThreadBase.RequestAbort();
-var
-  pid: TPid;
 begin
   FAbortRequested := True;
   FProcessLock.Enter();
   try
     if FActiveProcess <> nil then
     begin
-      pid := FActiveProcess.ProcessID;
-      if pid > 0 then
-        fpKill(pid, SIGTERM);
+      try
+        if FActiveProcess.Running() then
+          FActiveProcess.Terminate();
+      except
+      end;
     end;
   finally
     FProcessLock.Leave();
@@ -552,34 +529,20 @@ begin
 end;
 
 function TUpdaterThreadBase.RunCaptureWithEnv(const AExecutable: string;
-  const AParams: array of string; const ACwd, AExtraEnv: string; out AOutput: string): Integer;
+  const AParams: array of string; const ACwd, AExtraEnv: string; out AOutput: string): Int32;
 var
-  proc: TProcess;
-  buf: array[0..4095] of Byte;
-  n: LongInt;
-  ms: TMemoryStream;
-  i: Integer;
+  proc: TSubprocess;
+  outChunk, errChunk: string;
+  sb: TStringBuilder;
 begin
   Result := -1;
   AOutput := '';
   if IsAbortRequested() then Exit(-2);
 
-  proc := TProcess.Create(nil);
-  ms := TMemoryStream.Create();
+  proc := TSubprocess.Create(AExecutable);
+  sb := TStringBuilder.Create();
   try
-    proc.Executable := AExecutable;
-    for i := Low(AParams) to High(AParams) do
-      proc.Parameters.Add(AParams[i]);
-    if (ACwd <> '') and DirectoryExists(ACwd) then
-      proc.CurrentDirectory := ACwd;
-    if AExtraEnv <> '' then
-    begin
-      for i := 1 to GetEnvironmentVariableCount() do
-        proc.Environment.Add(GetEnvironmentString(i));
-      proc.Environment.Add(AExtraEnv);
-    end;
-    proc.Options := [poUsePipes, poStderrToOutPut];
-    proc.ShowWindow := swoHide;
+    ConfigureSubprocess(proc, AParams, ACwd, AExtraEnv);
 
     FProcessLock.Enter();
     try
@@ -589,84 +552,53 @@ begin
     end;
 
     try
-      proc.Execute();
-      while proc.Running do
+      proc.Start();
+      while proc.Read(25, outChunk, errChunk) do
       begin
+        if outChunk <> '' then sb.Append(outChunk);
+        if errChunk <> '' then sb.Append(errChunk);
         if IsAbortRequested() then
         begin
-          if proc.ProcessID > 0 then
-            fpKill(proc.ProcessID, SIGTERM);
-          proc.Terminate(1);
+          proc.Terminate();
           Break;
         end;
-        n := proc.Output.NumBytesAvailable;
-        if n > 0 then
-        begin
-          if n > SizeOf(buf) then n := SizeOf(buf);
-          n := proc.Output.Read(buf[0], n);
-          if n > 0 then
-            ms.WriteBuffer(buf[0], n);
-        end
-        else
-          Sleep(15);
       end;
-      repeat
-        n := proc.Output.Read(buf[0], SizeOf(buf));
-        if n > 0 then
-          ms.WriteBuffer(buf[0], n);
-      until n <= 0;
 
-      proc.WaitOnExit();
+      Result := proc.WaitForExit();
       if IsAbortRequested() then
-        Result := -2
-      else
-        Result := proc.ExitStatus;
-      if ms.Size > 0 then
+        Result := -2;
+      AOutput := sb.ToString();
+    except
+      on E: Exception do
       begin
-        SetLength(AOutput, ms.Size);
-        ms.Position := 0;
-        ms.ReadBuffer(AOutput[1], ms.Size);
-      end;
-    finally
-      FProcessLock.Enter();
-      try
-        FActiveProcess := nil;
-      finally
-        FProcessLock.Leave();
+        AOutput := E.Message;
+        Result := -1;
       end;
     end;
   finally
-    ms.Free();
-    proc.Free();
+    FProcessLock.Enter();
+    try
+      FActiveProcess := nil;
+    finally
+      FProcessLock.Leave();
+    end;
+    proc := nil;
   end;
 end;
 
 function TUpdaterThreadBase.RunStreamingCommand(const AExecutable: string;
-  const AParams: array of string; const ACwd: string; const AExtraEnv: string): Integer;
+  const AParams: array of string; const ACwd: string; const AExtraEnv: string): Int32;
 var
-  proc: TProcess;
-  buf: array[0..4095] of Byte;
-  n, i, nlPos: LongInt;
-  pending, line: string;
+  proc: TSubprocess;
+  nlPos: Int32;
+  outChunk, errChunk, pending, line: string;
 begin
   Result := -1;
   if IsAbortRequested() then Exit(-2);
 
-  proc := TProcess.Create(nil);
+  proc := TSubprocess.Create(AExecutable);
   try
-    proc.Executable := AExecutable;
-    for i := Low(AParams) to High(AParams) do
-      proc.Parameters.Add(AParams[i]);
-    if (ACwd <> '') and DirectoryExists(ACwd) then
-      proc.CurrentDirectory := ACwd;
-    if AExtraEnv <> '' then
-    begin
-      for i := 1 to GetEnvironmentVariableCount() do
-        proc.Environment.Add(GetEnvironmentString(i));
-      proc.Environment.Add(AExtraEnv);
-    end;
-    proc.Options := [poUsePipes, poStderrToOutPut];
-    proc.ShowWindow := swoHide;
+    ConfigureSubprocess(proc, AParams, ACwd, AExtraEnv);
 
     FProcessLock.Enter();
     try
@@ -676,78 +608,51 @@ begin
     end;
 
     try
-      proc.Execute();
+      proc.Start();
       pending := '';
-      while proc.Running do
+      while proc.Read(25, outChunk, errChunk) do
       begin
+        if outChunk <> '' then pending := pending + outChunk;
+        if errChunk <> '' then pending := pending + errChunk;
+
+        while True do
+        begin
+          nlPos := Pos(#10, pending);
+          if nlPos < 0 then Break;
+          line := TrimRight(Copy(pending, 0, nlPos));
+          Delete(pending, 0, nlPos + 1);
+          if line <> '' then
+            EmitLog(line);
+        end;
+
         if IsAbortRequested() then
         begin
-          if proc.ProcessID > 0 then
-            fpKill(proc.ProcessID, SIGTERM);
-          proc.Terminate(1);
+          proc.Terminate();
           Break;
         end;
-
-        n := proc.Output.NumBytesAvailable;
-        if n > 0 then
-        begin
-          if n > SizeOf(buf) then n := SizeOf(buf);
-          n := proc.Output.Read(buf[0], n);
-          if n > 0 then
-          begin
-            SetLength(line, n);
-            Move(buf[0], line[1], n);
-            pending := pending + line;
-            while Pos(#10, pending) > 0 do
-            begin
-              nlPos := Pos(#10, pending);
-              line := TrimRight(Copy(pending, 1, nlPos - 1));
-              Delete(pending, 1, nlPos);
-              if line <> '' then
-                EmitLog(line);
-            end;
-          end;
-        end
-        else
-          Sleep(25);
       end;
 
-      repeat
-        n := proc.Output.Read(buf[0], SizeOf(buf));
-        if n > 0 then
-        begin
-          SetLength(line, n);
-          Move(buf[0], line[1], n);
-          pending := pending + line;
-        end;
-      until n <= 0;
-
-      while Pos(#10, pending) > 0 do
-      begin
-        nlPos := Pos(#10, pending);
-        line := TrimRight(Copy(pending, 1, nlPos - 1));
-        Delete(pending, 1, nlPos);
-        if line <> '' then
-          EmitLog(line);
-      end;
       if Trim(pending) <> '' then
         EmitLog(TrimRight(pending));
 
-      proc.WaitOnExit();
+      Result := proc.WaitForExit();
       if IsAbortRequested() then
-        Result := -2
-      else
-        Result := proc.ExitStatus;
-    finally
-      FProcessLock.Enter();
-      try
-        FActiveProcess := nil;
-      finally
-        FProcessLock.Leave();
+        Result := -2;
+    except
+      on E: Exception do
+      begin
+        EmitLog('ERROR running ' + AExecutable + ': ' + E.Message);
+        Result := -1;
       end;
     end;
   finally
-    proc.Free();
+    FProcessLock.Enter();
+    try
+      FActiveProcess := nil;
+    finally
+      FProcessLock.Leave();
+    end;
+    proc := nil;
   end;
 end;
 
@@ -766,7 +671,7 @@ var
   jsonOut, lsOut, apiUrl, cntOut: string;
   relInfo: TRemoteReleaseInfo;
   ev: TUpdaterEvent;
-  rc: Integer;
+  rc: Int32;
 begin
   EmitPhase(upChecking, 0.1);
   if FConfig.DryRun then
@@ -775,7 +680,7 @@ begin
     st.RemoteLatestTag := 'v0.16.2';
     st.RemoteHeadShort := 'a25a5fce';
     st.UpdateAvailable := False;
-    FillChar(ev, SizeOf(ev), 0);
+    ClearUpdaterEvent(ev);
     ev.Kind := ueCheckDone;
     ev.Success := True;
     ev.Status := st;
@@ -813,7 +718,7 @@ begin
     begin
       st.RemoteHeadFull := ParseGitLsRemoteSha(lsOut, FConfig.Branch);
       if Length(st.RemoteHeadFull) >= 8 then
-        st.RemoteHeadShort := Copy(st.RemoteHeadFull, 1, 8)
+        st.RemoteHeadShort := Copy(st.RemoteHeadFull, 0, 8)
       else
         st.RemoteHeadShort := st.RemoteHeadFull;
 
@@ -822,7 +727,7 @@ begin
         EmitLog('[check] Remote ' + FConfig.Branch + ' HEAD: ' + st.RemoteHeadShort);
         if st.IsGitRepo and (st.LocalCommitShort <> '') then
         begin
-          st.UpdateAvailable := not SameText(st.LocalCommitShort, Copy(st.RemoteHeadFull, 1, Length(st.LocalCommitShort)));
+          st.UpdateAvailable := not SameText(st.LocalCommitShort, Copy(st.RemoteHeadFull, 0, Length(st.LocalCommitShort)));
           if st.UpdateAvailable and
              (RunCaptureCommand('git', ['-C', ExcludeTrailingPathDelimiter(ExpandHomePath(FConfig.WorkspaceDir)),
                'rev-list', '--count', 'HEAD..' + st.RemoteHeadFull], '', cntOut) = 0) then
@@ -836,7 +741,7 @@ begin
       EmitLog('[check] git ls-remote failed (check network connectivity).');
   end;
 
-  FillChar(ev, SizeOf(ev), 0);
+  ClearUpdaterEvent(ev);
   ev.Kind := ueCheckDone;
   ev.Success := True;
   ev.Status := st;
@@ -857,40 +762,30 @@ end;
 
 function DirectoryHasFiles(const ADir: string): Boolean;
 var
-  sr: TSearchRec;
+  entries: TList<TDirEntry>;
 begin
   Result := False;
   if not DirectoryExists(ADir) then Exit(False);
-  if FindFirst(IncludeTrailingPathDelimiter(ADir) + '*', faAnyFile, sr) = 0 then
-  begin
-    try
-      repeat
-        if (sr.Name <> '.') and (sr.Name <> '..') then
-          Exit(True);
-      until FindNext(sr) <> 0;
-    finally
-      FindClose(sr);
-    end;
+  try
+    entries := ListDirectory(ADir);
+    Result := entries.Count > 0;
+  except
+    Result := False;
   end;
 end;
 
-function FirstLines(const AStr: string; AMaxLines: Integer): string;
+function FirstLines(const AStr: string; AMaxLines: Int32): string;
 var
-  sl: TStringList;
-  i: Integer;
+  lines: TList<string>;
+  i: Int32;
 begin
   Result := '';
   if Trim(AStr) = '' then Exit;
-  sl := TStringList.Create();
-  try
-    sl.Text := AStr;
-    for i := 0 to Min(sl.Count - 1, AMaxLines - 1) do
-    begin
-      if Result <> '' then Result := Result + LineEnding;
-      Result := Result + '      ' + sl[i];
-    end;
-  finally
-    sl.Free();
+  lines := SplitLines(AStr);
+  for i := 0 to Min(lines.Count - 1, AMaxLines - 1) do
+  begin
+    if Result <> '' then Result := Result + LineEnding;
+    Result := Result + '      ' + lines[i];
   end;
 end;
 
@@ -898,7 +793,7 @@ function TUpdaterPipelineWorker.CompileCompilerBinary(const ACompilerBin, ATreeR
   out AErrSummary: string): Boolean;
 var
   srcPath, unitComp, unitStd, outDir, outText: string;
-  rc: Integer;
+  rc: Int32;
 begin
   Result := False;
   AErrSummary := '';
@@ -938,28 +833,26 @@ end;
 
 function TUpdaterPipelineWorker.RunSmokeProbe(const ACompilerBin, ATreeRoot: string): Boolean;
 var
-  tmpDir, pasPath, exePath, unitComp, unitStd, outText: string;
-  sl: TStringList;
-  rc: Integer;
+  tmpDir, pasPath, exePath, unitComp, unitStd, outText, smokeSrc: string;
+  rc: Int32;
 begin
   Result := False;
-  tmpDir := Format('/tmp/blaise_smoke_%d_%d', [fpGetPid(), Random(100000)]);
+  tmpDir := Format('/tmp/blaise_smoke_%d_%d', [libc_getpid(), Random(100000)]);
   ForceDirectories(tmpDir);
   pasPath := tmpDir + '/smoke.pas';
   exePath := tmpDir + '/smoke';
   unitComp := ExcludeTrailingPathDelimiter(ATreeRoot) + '/compiler/src/main/pascal';
   unitStd := ExcludeTrailingPathDelimiter(ATreeRoot) + '/stdlib/src/main/pascal';
 
-  sl := TStringList.Create();
   try
-    sl.Text :=
+    smokeSrc :=
       'program P;' + LineEnding +
       'var X: Int64;' + LineEnding +
       'begin' + LineEnding +
       '  X := 6 * 7;' + LineEnding +
       '  WriteLn(X)' + LineEnding +
-      'end.';
-    sl.SaveToFile(pasPath);
+      'end.' + LineEnding;
+    FtWriteTextFile(pasPath, smokeSrc);
 
     rc := RunCaptureWithEnv(ACompilerBin,
       ['--source', pasPath,
@@ -981,7 +874,6 @@ begin
     else
       EmitLog('    smoke execution returned "' + Trim(outText) + '" (expected "42")');
   finally
-    sl.Free();
     DeleteDirectoryRecursive(tmpDir);
   end;
 end;
@@ -989,7 +881,7 @@ end;
 function TUpdaterPipelineWorker.EnsureRepoSynced(): Boolean;
 var
   ws, branch, targetRef, dirtyOut, shaOut: string;
-  rc: Integer;
+  rc: Int32;
 begin
   ws := ExcludeTrailingPathDelimiter(ExpandHomePath(FConfig.WorkspaceDir));
   branch := Trim(FConfig.Branch);
@@ -1066,7 +958,7 @@ var
   ws, seedDir, seedBin, apiUrl, jsonOut, tarUrl, tarTmp: string;
   relInfo: TRemoteReleaseInfo;
   st: TLocalBlaiseStatus;
-  rc: Integer;
+  rc: Int32;
 begin
   Result := False;
   ASeedTag := Trim(FConfig.SeedReleaseTag);
@@ -1136,7 +1028,7 @@ begin
       ExpectedReleaseTarballName(ASeedTag, DetectHostPlatformSuffix());
 
   ForceDirectories(seedDir);
-  tarTmp := '/tmp/blaise-' + ASeedTag + '-' + IntToStr(fpGetPid()) + '.tar.gz';
+  tarTmp := '/tmp/blaise-' + ASeedTag + '-' + IntToStr(libc_getpid()) + '.tar.gz';
   try
     EmitLog('$ curl -fL -o ' + tarTmp + ' ' + tarUrl);
     rc := RunStreamingCommand('curl', ['-fL', '--retry', '2', '-o', tarTmp, tarUrl], ws);
@@ -1173,8 +1065,8 @@ function TUpdaterPipelineWorker.TryDirectOneStepBuild(const ASeedTag: string): B
 var
   ws, preDirName, preDir, preBin, verStr, errSummary, cand: string;
   st: TLocalBlaiseStatus;
-  candidates: TStringList;
-  i: Integer;
+  candidates: TList<string>;
+  i: Int32;
 begin
   Result := False;
   if not FConfig.FastDirectFirst then Exit(False);
@@ -1189,45 +1081,41 @@ begin
 
   EmitPhase(upDirectTry, 0.28);
 
-  candidates := TStringList.Create();
-  try
-    if (st.LatestPreTag <> '') and IsExecutableFile(ws + '/releases/' + st.LatestPreTag + '/blaise') then
-      candidates.Add(ws + '/releases/' + st.LatestPreTag + '/blaise');
-    if (st.CompilerTargetBinary <> '') and (candidates.IndexOf(st.CompilerTargetBinary) < 0) then
-      candidates.Add(st.CompilerTargetBinary);
-    if (ASeedTag <> '') and IsExecutableFile(ws + '/releases/' + ASeedTag + '/blaise') then
+  candidates := TList<string>.Create();
+  if (st.LatestPreTag <> '') and IsExecutableFile(ws + '/releases/' + st.LatestPreTag + '/blaise') then
+    candidates.Add(ws + '/releases/' + st.LatestPreTag + '/blaise');
+  if (st.CompilerTargetBinary <> '') and (candidates.IndexOf(st.CompilerTargetBinary) < 0) then
+    candidates.Add(st.CompilerTargetBinary);
+  if (ASeedTag <> '') and IsExecutableFile(ws + '/releases/' + ASeedTag + '/blaise') then
+  begin
+    cand := ws + '/releases/' + ASeedTag + '/blaise';
+    if candidates.IndexOf(cand) < 0 then
+      candidates.Add(cand);
+  end;
+
+  for i := 0 to candidates.Count - 1 do
+  begin
+    if IsAbortRequested() then Exit(False);
+    cand := candidates[i];
+    EmitLog('[direct] Trying 1-step compile with: ' + cand);
+    ForceDirectories(preDir);
+    if CompileCompilerBinary(cand, ws, preBin + '.direct', errSummary) and
+       RunSmokeProbe(preBin + '.direct', ws) then
     begin
-      cand := ws + '/releases/' + ASeedTag + '/blaise';
-      if candidates.IndexOf(cand) < 0 then
-        candidates.Add(cand);
+      if FileExists(preBin) then
+        DeleteFile(preBin);
+      RenameFile(preBin + '.direct', preBin);
+      SetPermissions(preBin, $1ED);
+      FRollingPreBin := preBin;
+      FRollingVersion := preDirName;
+      EmitLog('[direct] 1-step direct build + smoke test succeeded; skipping commit replay.');
+      EmitProgress(0.75);
+      Exit(True);
     end;
 
-    for i := 0 to candidates.Count - 1 do
-    begin
-      if IsAbortRequested() then Exit(False);
-      cand := candidates[i];
-      EmitLog('[direct] Trying 1-step compile with: ' + cand);
-      ForceDirectories(preDir);
-      if CompileCompilerBinary(cand, ws, preBin + '.direct', errSummary) and
-         RunSmokeProbe(preBin + '.direct', ws) then
-      begin
-        if FileExists(preBin) then
-          DeleteFile(preBin);
-        RenameFile(preBin + '.direct', preBin);
-        fpChmod(PChar(preBin), &755);
-        FRollingPreBin := preBin;
-        FRollingVersion := preDirName;
-        EmitLog('[direct] 1-step direct build + smoke test succeeded; skipping commit replay.');
-        EmitProgress(0.75);
-        Exit(True);
-      end;
-
-      if FileExists(preBin + '.direct') then
-        DeleteFile(preBin + '.direct');
-      EmitLog('[direct] Candidate could not directly build target commit: ' + errSummary);
-    end;
-  finally
-    candidates.Free();
+    if FileExists(preBin + '.direct') then
+      DeleteFile(preBin + '.direct');
+    EmitLog('[direct] Candidate could not directly build target commit: ' + errSummary);
   end;
 
   EmitLog('[direct] Falling back to pure-Pascal rolling bootstrap chain...');
@@ -1237,10 +1125,10 @@ function TUpdaterPipelineWorker.RunPascalRollingBootstrap(const ASeedTag: string
 var
   ws, toSha, startSha, startLabel, startBin, curBin, wt, errSummary: string;
   revOut, subjOut, sha, shortSha, preDirName, preDir, preBin, verStr: string;
-  commits: TStringList;
+  rawCommits, commits: TList<string>;
   st: TLocalBlaiseStatus;
-  i, rc: Integer;
-  frac: Double;
+  i, rc: Int32;
+  frac: Float64;
 begin
   Result := False;
   ws := ExcludeTrailingPathDelimiter(ExpandHomePath(FConfig.WorkspaceDir));
@@ -1270,7 +1158,7 @@ begin
   begin
     startSha := FConfig.LastBuiltSha;
     startBin := ws + '/releases/' + st.LatestPreTag + '/blaise';
-    startLabel := st.LatestPreTag + ' (' + Copy(startSha, 1, 8) + ')';
+    startLabel := st.LatestPreTag + ' (' + Copy(startSha, 0, 8) + ')';
   end
   else
   begin
@@ -1301,99 +1189,96 @@ begin
   preBin := preDir + '/blaise';
   ForceDirectories(preDir);
 
-  commits := TStringList.Create();
+  rc := RunCaptureCommand('git', ['-C', ws, 'rev-list', '--reverse', '--first-parent', startSha + '..' + toSha], '', revOut);
+  if rc <> 0 then
+  begin
+    EmitLog('ERROR: git rev-list failed with code ' + IntToStr(rc));
+    Exit(False);
+  end;
+
+  rawCommits := SplitLines(Trim(revOut));
+  commits := TList<string>.Create();
+  for i := 0 to rawCommits.Count - 1 do
+    if Trim(rawCommits[i]) <> '' then
+      commits.Add(Trim(rawCommits[i]));
+
+  EmitLog('[rolling] Starting from ' + startLabel + ' -> ' + Copy(toSha, 0, 8) +
+    ' (' + IntToStr(commits.Count) + ' commit(s) to replay)');
+
+  if commits.Count = 0 then
+  begin
+    CopyBinaryWithMode(startBin, preBin, not SameText(startBin, preBin));
+    FRollingPreBin := preBin;
+    FRollingVersion := preDirName;
+    EmitProgress(0.75);
+    Exit(True);
+  end;
+
+  wt := Format('/tmp/blaise_rollboot_%d_%d', [libc_getpid(), Random(100000)]);
   try
-    rc := RunCaptureCommand('git', ['-C', ws, 'rev-list', '--reverse', '--first-parent', startSha + '..' + toSha], '', revOut);
+    rc := RunCaptureCommand('git', ['-C', ws, 'worktree', 'add', '--detach', wt, startSha], '', revOut);
     if rc <> 0 then
     begin
-      EmitLog('ERROR: git rev-list failed with code ' + IntToStr(rc));
+      EmitLog('ERROR: Failed to create git worktree: ' + Trim(revOut));
       Exit(False);
     end;
-    commits.Text := Trim(revOut);
-    for i := commits.Count - 1 downto 0 do
-      if Trim(commits[i]) = '' then
-        commits.Delete(i);
 
-    EmitLog('[rolling] Starting from ' + startLabel + ' -> ' + Copy(toSha, 1, 8) +
-      ' (' + IntToStr(commits.Count) + ' commit(s) to replay)');
-
-    if commits.Count = 0 then
+    curBin := startBin;
+    for i := 0 to commits.Count - 1 do
     begin
-      CopyBinaryWithMode(startBin, preBin, not SameText(startBin, preBin));
-      FRollingPreBin := preBin;
-      FRollingVersion := preDirName;
-      EmitProgress(0.75);
-      Exit(True);
-    end;
+      if IsAbortRequested() then Exit(False);
 
-    wt := Format('/tmp/blaise_rollboot_%d_%d', [fpGetPid(), Random(100000)]);
-    try
-      rc := RunCaptureCommand('git', ['-C', ws, 'worktree', 'add', '--detach', wt, startSha], '', revOut);
-      if rc <> 0 then
+      sha := commits[i];
+      shortSha := Copy(sha, 0, 8);
+      subjOut := '';
+      if RunCaptureCommand('git', ['-C', wt, 'log', '-1', '--format=%s', sha], '', revOut) = 0 then
+        subjOut := Trim(revOut);
+
+      EmitLog(Format('[%d/%d] %s  %s', [i + 1, commits.Count, shortSha, subjOut]));
+
+      if RunCaptureCommand('git', ['-C', wt, 'checkout', '--quiet', '--detach', sha], '', revOut) <> 0 then
       begin
-        EmitLog('ERROR: Failed to create git worktree: ' + Trim(revOut));
+        EmitLog('ERROR: Worktree checkout failed at ' + shortSha + ': ' + Trim(revOut));
         Exit(False);
       end;
 
-      curBin := startBin;
-      for i := 0 to commits.Count - 1 do
+      if not CompileCompilerBinary(curBin, wt, wt + '/_boot/blaise', errSummary) then
       begin
-        if IsAbortRequested() then Exit(False);
-
-        sha := Trim(commits[i]);
-        shortSha := Copy(sha, 1, 8);
-        subjOut := '';
-        if RunCaptureCommand('git', ['-C', wt, 'log', '-1', '--format=%s', sha], '', revOut) = 0 then
-          subjOut := Trim(revOut);
-
-        EmitLog(Format('[%d/%d] %s  %s', [i + 1, commits.Count, shortSha, subjOut]));
-
-        if RunCaptureCommand('git', ['-C', wt, 'checkout', '--quiet', '--detach', sha], '', revOut) <> 0 then
-        begin
-          EmitLog('ERROR: Worktree checkout failed at ' + shortSha + ': ' + Trim(revOut));
-          Exit(False);
-        end;
-
-        if not CompileCompilerBinary(curBin, wt, wt + '/_boot/blaise', errSummary) then
-        begin
-          EmitLog('BOOTSTRAP_BROKEN at ' + shortSha + ' (' + subjOut + ')');
-          EmitLog(errSummary);
-          Exit(False);
-        end;
-
-        if not RunSmokeProbe(wt + '/_boot/blaise', wt) then
-        begin
-          EmitLog('SMOKE_FAILED at ' + shortSha + ' (' + subjOut + ')');
-          Exit(False);
-        end;
-
-        ForceDirectories(wt + '/_carry');
-        CopyBinaryWithMode(wt + '/_boot/blaise', wt + '/_carry/blaise', True);
-        curBin := wt + '/_carry/blaise';
-
-        frac := Double(i + 1) / Double(commits.Count);
-        EmitProgress(0.30 + (frac * 0.45));
+        EmitLog('BOOTSTRAP_BROKEN at ' + shortSha + ' (' + subjOut + ')');
+        EmitLog(errSummary);
+        Exit(False);
       end;
 
-      CopyBinaryWithMode(curBin, preBin, True);
-      FRollingPreBin := preBin;
-      FRollingVersion := preDirName;
-      EmitLog('[rolling] Installed ' + preBin + ' [version ' + verStr + ']');
-      EmitProgress(0.75);
-      Result := not IsAbortRequested();
-    finally
-      RunCaptureCommand('git', ['-C', ws, 'worktree', 'remove', '--force', wt], '', revOut);
-      DeleteDirectoryRecursive(wt);
+      if not RunSmokeProbe(wt + '/_boot/blaise', wt) then
+      begin
+        EmitLog('SMOKE_FAILED at ' + shortSha + ' (' + subjOut + ')');
+        Exit(False);
+      end;
+
+      ForceDirectories(wt + '/_carry');
+      CopyBinaryWithMode(wt + '/_boot/blaise', wt + '/_carry/blaise', True);
+      curBin := wt + '/_carry/blaise';
+
+      frac := Float64(i + 1) / Float64(commits.Count);
+      EmitProgress(0.30 + (frac * 0.45));
     end;
+
+    CopyBinaryWithMode(curBin, preBin, True);
+    FRollingPreBin := preBin;
+    FRollingVersion := preDirName;
+    EmitLog('[rolling] Installed ' + preBin + ' [version ' + verStr + ']');
+    EmitProgress(0.75);
+    Result := not IsAbortRequested();
   finally
-    commits.Free();
+    RunCaptureCommand('git', ['-C', ws, 'worktree', 'remove', '--force', wt], '', revOut);
+    DeleteDirectoryRecursive(wt);
   end;
 end;
 
 function TUpdaterPipelineWorker.BuildCompilerStage(): Boolean;
 var
   ws, pasbuildExe, outBin, errSummary: string;
-  rc: Integer;
+  rc: Int32;
 begin
   Result := False;
   ws := ExcludeTrailingPathDelimiter(ExpandHomePath(FConfig.WorkspaceDir));
@@ -1432,7 +1317,7 @@ function TUpdaterPipelineWorker.RunPascalFixpointCheck(): Boolean;
 var
   ws, targetBin, workDir, stage2Dir, stage3Dir, stage2Bin, stage3Bin, errSummary, outText: string;
   byteSize: Int64;
-  rc: Integer;
+  rc: Int32;
 begin
   if not FConfig.VerifyFixpoint then
   begin
@@ -1447,7 +1332,7 @@ begin
 
   EmitPhase(upFixpointCheck, 0.86);
 
-  workDir := Format('/tmp/fpbin_%d_%d', [fpGetPid(), Random(100000)]);
+  workDir := Format('/tmp/fpbin_%d_%d', [libc_getpid(), Random(100000)]);
   stage2Dir := workDir + '/stage2';
   stage3Dir := workDir + '/stage3';
   stage2Bin := stage2Dir + '/blaise';
@@ -1482,7 +1367,7 @@ begin
     EmitLog('[fixpoint 3/3] Comparing stage-2 vs stage-3 bytes...');
     if not CompareFilesByteIdentical(stage2Bin, stage3Bin, byteSize) then
     begin
-      EmitLog('BINARY_FIXPOINT_MISMATCH: stage-2 and stage-3 binaries differ!');
+      EmitLog('BINARY_FIXPOINT_MISMATCH: stage-2 and stage-3 binaries differ');
       Exit(False);
     end;
 
@@ -1497,7 +1382,6 @@ end;
 function TUpdaterPipelineWorker.InstallBinariesAndCfg(const ASeedTag: string): Boolean;
 var
   ws, preDir, cfgPath, seedDir, installDir: string;
-  sl: TStringList;
 begin
   Result := False;
   ws := ExcludeTrailingPathDelimiter(ExpandHomePath(FConfig.WorkspaceDir));
@@ -1519,20 +1403,14 @@ begin
     begin
       DeleteFile(FRollingPreBin);
       RenameFile(preDir + '/blaise.new', FRollingPreBin);
-      fpChmod(PChar(FRollingPreBin), &755);
+      SetPermissions(FRollingPreBin, $1ED);
       EmitLog('[install] Updated ' + FRollingPreBin + ' from compiled stage binary.');
     end;
   end;
 
   cfgPath := preDir + '/blaise.cfg';
-  sl := TStringList.Create();
-  try
-    sl.Text := BuildSelfContainedCfgContent();
-    sl.SaveToFile(cfgPath);
-    EmitLog('[install] Wrote ' + cfgPath);
-  finally
-    sl.Free();
-  end;
+  FtWriteTextFile(cfgPath, BuildSelfContainedCfgContent());
+  EmitLog('[install] Wrote ' + cfgPath);
 
   CopyBinaryWithMode(seedDir + '/pdr', preDir + '/pdr', False);
   CopyBinaryWithMode(seedDir + '/pdr-dap', preDir + '/pdr-dap', False);
@@ -1568,10 +1446,10 @@ var
 begin
   EmitPhase(upSyncRepo, 0.10);
   EmitLog('[dry-run] Would sync ' + FConfig.RepoUrl + ' (' + FConfig.Branch + ') into ' + FConfig.WorkspaceDir);
-  Sleep(30);
+  FtSleep(30);
   if IsAbortRequested() then
   begin
-    FillChar(ev, SizeOf(ev), 0);
+    ClearUpdaterEvent(ev);
     ev.Kind := uePipelineDone;
     ev.Phase := upAborted;
     ev.Success := False;
@@ -1581,7 +1459,7 @@ begin
 
   EmitPhase(upDownloadSeed, 0.25);
   EmitLog('[dry-run] Would ensure release seed tag: ' + FConfig.SeedReleaseTag);
-  Sleep(30);
+  FtSleep(30);
 
   if FConfig.FastDirectFirst then
   begin
@@ -1594,7 +1472,7 @@ begin
     EmitLog('[dry-run] [1/2] abc1234  simulated pure-Pascal rolling step');
     EmitLog('[dry-run] [2/2] def5678  simulated final commit step');
   end;
-  Sleep(30);
+  FtSleep(30);
 
   EmitPhase(upStageCompiler, 0.80);
   EmitLog('[dry-run] Would build compiler target binary via pasbuild');
@@ -1607,7 +1485,7 @@ begin
   EmitLog('[dry-run] Would write blaise.cfg and symlink into ' + FConfig.BinInstallDir);
 
   EmitProgress(1.0);
-  FillChar(ev, SizeOf(ev), 0);
+  ClearUpdaterEvent(ev);
   ev.Kind := uePipelineDone;
   ev.Phase := upCompleted;
   ev.Success := True;
@@ -1651,7 +1529,7 @@ begin
   if (not ok) and IsAbortRequested() then
     finalPhase := upAborted;
 
-  FillChar(ev, SizeOf(ev), 0);
+  ClearUpdaterEvent(ev);
   ev.Kind := uePipelineDone;
   ev.Phase := finalPhase;
   ev.Success := ok;

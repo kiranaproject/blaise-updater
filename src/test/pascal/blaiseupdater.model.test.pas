@@ -3,12 +3,11 @@
 
 unit BlaiseUpdater.Model.Test;
 
-{$mode objfpc}{$H+}
-
 interface
 
 uses
-  Classes, SysUtils, fpcunit, testregistry,
+  Classes, SysUtils, Math, blaise.testing,
+  Floria.Toolkit.Types,
   BlaiseUpdater.Model, BlaiseUpdater.Worker;
 
 type
@@ -25,12 +24,14 @@ type
 
 implementation
 
+function libc_getpid(): Int32; external name 'getpid';
+
 procedure TBlaiseUpdaterModelTest.TestDefaultAndIniRoundTrip();
 var
   tmpIni: string;
   cfg, loaded: TUpdaterConfig;
 begin
-  tmpIni := Format('/tmp/blaise_updater_test_%d_%d.ini', [GetProcessID(), Random(100000)]);
+  tmpIni := Format('/tmp/blaise_updater_test_%d_%d.ini', [libc_getpid(), Random(100000)]);
   try
     cfg := DefaultUpdaterConfig();
     cfg.WorkspaceDir := '/tmp/blaise_ws_test';
@@ -110,7 +111,7 @@ begin
 
   rel := ParseGitHubReleaseJson('{"message":"API rate limit exceeded"}', 'linux-x86_64');
   AssertFalse('Rate limit JSON is marked invalid', rel.Valid);
-  AssertTrue('Error preserves API message', Pos('rate limit', rel.ErrorMessage) > 0);
+  AssertTrue('Error preserves API message', Pos('rate limit', rel.ErrorMessage) >= 0);
 end;
 
 procedure TBlaiseUpdaterModelTest.TestParseGitLsRemoteSha();
@@ -129,7 +130,7 @@ end;
 
 procedure TBlaiseUpdaterModelTest.TestParseBootstrapAndInstalledLines();
 var
-  idx, tot: Integer;
+  idx, tot: Int32;
   desc, binPath, ver: string;
 begin
   AssertTrue('Parses rolling bootstrap step line',
@@ -151,36 +152,31 @@ end;
 procedure TBlaiseUpdaterModelTest.TestSelfContainedCfgAndPlatform();
 var
   cfgText, tmpDir, fileA, fileB, fileC: string;
-  sl: TStringList;
   sz: Int64;
 begin
   cfgText := BuildSelfContainedCfgContent();
-  AssertTrue('Includes relative rtl-src', Pos('rtl-src=../../compiler/src/main/pascal', cfgText) > 0);
-  AssertTrue('Includes relative unit-path', Pos('unit-path=../../stdlib/src/main/pascal', cfgText) > 0);
-  AssertTrue('Platform suffix starts with linux-', Pos('linux-', DetectHostPlatformSuffix()) = 1);
+  AssertTrue('Includes relative rtl-src', Pos('rtl-src=../../compiler/src/main/pascal', cfgText) >= 0);
+  AssertTrue('Includes relative unit-path', Pos('unit-path=../../stdlib/src/main/pascal', cfgText) >= 0);
+  AssertTrue('Platform suffix starts with linux-', Pos('linux-', DetectHostPlatformSuffix()) = 0);
   AssertEquals('Repo API derivation works', 'https://api.github.com/repos/graemeg/blaise/releases/latest',
     DeriveGitHubApiLatestReleaseUrl('https://github.com/graemeg/blaise.git'));
   AssertEquals('PreRelease dir normalizes snapshot', 'v0.16.2-pre', ComputePreReleaseDirName('0.16.2-SNAPSHOT'));
   AssertEquals('PreRelease dir normalizes release', 'v0.17.0-pre', ComputePreReleaseDirName('0.17.0'));
 
-  tmpDir := Format('/tmp/bu_cmp_test_%d', [GetProcessID()]);
+  tmpDir := Format('/tmp/bu_cmp_test_%d', [libc_getpid()]);
   ForceDirectories(tmpDir);
   fileA := tmpDir + '/a.bin';
   fileB := tmpDir + '/b.bin';
   fileC := tmpDir + '/c.bin';
-  sl := TStringList.Create();
   try
-    sl.Text := 'identical-payload-1234';
-    sl.SaveToFile(fileA);
-    sl.SaveToFile(fileB);
-    sl.Text := 'different-payload-9999';
-    sl.SaveToFile(fileC);
+    FtWriteTextFile(fileA, 'identical-payload-1234' + LineEnding);
+    FtWriteTextFile(fileB, 'identical-payload-1234' + LineEnding);
+    FtWriteTextFile(fileC, 'different-payload-9999' + LineEnding);
 
     AssertTrue('Identical files pass byte compare', CompareFilesByteIdentical(fileA, fileB, sz));
     AssertTrue('Byte size reported > 0', sz > 0);
     AssertFalse('Different files fail byte compare', CompareFilesByteIdentical(fileA, fileC, sz));
   finally
-    sl.Free();
     DeleteDirectoryRecursive(tmpDir);
   end;
   AssertFalse('Recursive delete removes temp dir', DirectoryExists(tmpDir));

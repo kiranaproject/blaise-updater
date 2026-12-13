@@ -15,21 +15,22 @@
     <unitPaths>
       <path>src/main/pascal</path>
     </unitPaths>
-    <compilerOptions>
-      <option>-gl</option>
-    </compilerOptions>
   </build>
+  
+  <compilers>
+    <compiler>
+      <name>blaise</name>
+      <minimumVersion>0.16.0</minimumVersion>
+    </compiler>
+  </compilers>
 
   <test>
     <testSource>TestRunner.pas</testSource>
-    <frameworkOptions>
-      <option>--all --format=plain</option>
-    </frameworkOptions>
   </test>
 
   <dependencies>
     <dependency>
-      <name>florialib</name>
+      <name>floria-toolkit</name>
       <version>0.0.1-SNAPSHOT</version>
     </dependency>
     <dependency>

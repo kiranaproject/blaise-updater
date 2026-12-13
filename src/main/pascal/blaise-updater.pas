@@ -3,12 +3,7 @@
 
 program blaise_updater;
 
-{$mode objfpc}{$H+}
-
 uses
-  {$IFDEF UNIX}
-  cthreads,
-  {$ENDIF}
   Classes, SysUtils,
   Floria.Toolkit,
   BlaiseUpdater.Model, BlaiseUpdater.Worker, BlaiseUpdater.Styles, BlaiseUpdater.Window;
@@ -27,7 +22,7 @@ end;
 
 var
   AppWindow: TBlaiseUpdaterWindow;
-  i: Integer;
+  i: Int32;
   arg: string;
   isDryRun: Boolean;
 begin
@@ -62,6 +57,6 @@ begin
     AppWindow.Show();
     FtApp().Run();
   finally
-    AppWindow.Free();
+    AppWindow := nil;
   end;
 end.

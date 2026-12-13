@@ -3,13 +3,11 @@
 
 unit BlaiseUpdater.Window.Test;
 
-{$mode objfpc}{$H+}
-
 interface
 
 uses
-  Classes, SysUtils, fpcunit, testregistry,
-  Floria.Toolkit,
+  Classes, SysUtils, Math, blaise.testing,
+  Floria.Toolkit, Floria.Toolkit.Types,
   BlaiseUpdater.Model, BlaiseUpdater.Window;
 
 type
@@ -27,20 +25,18 @@ type
 
 implementation
 
+function libc_getpid(): Int32; external name 'getpid';
+
 procedure TBlaiseUpdaterWindowTest.SetUp();
 begin
   FtApp().Initialize();
-  FTestIniPath := Format('/tmp/blaise_updater_win_test_%d_%d.ini', [GetProcessID(), Random(100000)]);
+  FTestIniPath := Format('/tmp/blaise_updater_win_test_%d_%d.ini', [libc_getpid(), Random(100000)]);
   FWindow := TBlaiseUpdaterWindow.Create(FTestIniPath, False);
 end;
 
 procedure TBlaiseUpdaterWindowTest.TearDown();
 begin
-  if FWindow <> nil then
-  begin
-    FWindow.Free();
-    FWindow := nil;
-  end;
+  FWindow := nil;
   if (FTestIniPath <> '') and FileExists(FTestIniPath) then
     DeleteFile(FTestIniPath);
 end;
@@ -48,7 +44,7 @@ end;
 procedure TBlaiseUpdaterWindowTest.TestWindowAndFTMLComponentResolution();
 var
   logCardBefore, logCardAfter: TFtWidget;
-  hBefore, hAfter: Integer;
+  hBefore, hAfter: Int32;
 begin
   AssertNotNull('Window must be created', FWindow);
   AssertTrue('ExtendedClientArea enabled from FTML', FWindow.ExtendedClientArea);
@@ -90,7 +86,7 @@ procedure TBlaiseUpdaterWindowTest.TestDryRunPipelineLifecycle();
 var
   pb: TFtProgressBar;
   txtLog: TFtTextArea;
-  waitedMs: Integer;
+  waitedMs: Int32;
 begin
   FWindow.SetDryRun(True);
   FWindow.StartPipeline(False);
@@ -100,7 +96,7 @@ begin
   while FWindow.IsRunning and (waitedMs < 5000) do
   begin
     FWindow.DrainWorkerEvents();
-    Sleep(20);
+    FtSleep(20);
     Inc(waitedMs, 20);
   end;
   FWindow.DrainWorkerEvents();
@@ -111,8 +107,8 @@ begin
   pb := TFtProgressBar(FWindow.FindWidget('pbProgress'));
   txtLog := TFtTextArea(FWindow.FindWidget('txtLog'));
   AssertEquals('Progress bar reaches 100%', 1.0, pb.Value, 0.001);
-  AssertTrue('Log captured dry-run steps', Pos('[dry-run]', txtLog.Text) > 0);
-  AssertTrue('Log mentions fixpoint check', Pos('BINARY_FIXPOINT_OK', txtLog.Text) > 0);
+  AssertTrue('Log captured dry-run steps', Pos('[dry-run]', txtLog.Text) >= 0);
+  AssertTrue('Log mentions fixpoint check', Pos('BINARY_FIXPOINT_OK', txtLog.Text) >= 0);
 end;
 
 initialization

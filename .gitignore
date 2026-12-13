@@ -19,3 +19,4 @@ scratch/
 *.bak
 *.orig
 .DS_Store
+.ide/

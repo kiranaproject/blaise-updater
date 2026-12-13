@@ -3,27 +3,24 @@
 
 unit BlaiseUpdater.Window;
 
-{$mode objfpc}{$H+}
-
 interface
 
 uses
-  Classes, SysUtils, Math,
-  Floria.Toolkit, Floria.Toolkit.FTML,
-  BlaiseUpdater.Model, BlaiseUpdater.Worker, BlaiseUpdater.Styles;
-
-{$R blaiseupdater.res}
+  Classes, SysUtils, Math, StrUtils, Generics.Collections,
+  Floria.Toolkit, Floria.Toolkit.Types, Floria.Toolkit.FTML,
+  BlaiseUpdater.Res, BlaiseUpdater.Model, BlaiseUpdater.Worker, BlaiseUpdater.Styles;
 
 type
   TBlaiseUpdaterWindow = class(TFtFTMLForm)
   private
     FConfig        : TUpdaterConfig;
     FConfigIniPath : string;
+    FAutoCheck     : Boolean;
     FStatus        : TLocalBlaiseStatus;
     FCurrentPhase  : TUpdaterPhase;
     FActiveWorker  : TUpdaterThreadBase;
     FRunning       : Boolean;
-    FLogLines      : TStringList;
+    FLogLines      : TList<string>;
 
     // UI widgets resolved from FTML
     FLblLocalValue      : TFtLabel;
@@ -54,11 +51,12 @@ type
     procedure SetupUI();
     procedure PopulateInputsFromConfig();
     procedure PullConfigFromInputs();
+    function  JoinLogLines(): string;
     procedure FlushLogView();
     procedure UpdateActionButtonsState();
     procedure UpdateThemeButtonLabel();
     procedure RenderStatusLabels(const AStatus: TLocalBlaiseStatus; ARemoteChecked: Boolean);
-    procedure SetPhaseAndProgress(APhase: TUpdaterPhase; AProgress: Double);
+    procedure SetPhaseAndProgress(APhase: TUpdaterPhase; AProgress: Float64);
     procedure StopAndFreeWorker();
 
     procedure HandleAppTimer(Sender: TObject);
@@ -70,9 +68,11 @@ type
     procedure HandleBootstrapLocalClick(Sender: TObject);
     procedure HandleUpdateClick(Sender: TObject);
   protected
-    procedure DoMouseDown(AX, AY, AButton: Integer); override;
+    procedure DoMouseDown(AX, AY, AButton: Int32); override;
+    function  DoClose(): Boolean; override;
   public
     constructor Create(const ACustomIniPath: string = ''; AAutoCheck: Boolean = True); reintroduce;
+    procedure AfterConstruction(); override;
     destructor Destroy(); override;
 
     procedure AppendLogLine(const ALine: string);
@@ -97,13 +97,18 @@ begin
   inherited Create(900, 700, 'Blaise Updater', 'TBlaiseUpdaterWindow');
 
   FConfigIniPath := ACustomIniPath;
+  FAutoCheck := AAutoCheck;
   FConfig := LoadUpdaterConfig(FConfigIniPath);
   FCurrentPhase := upIdle;
   FActiveWorker := nil;
   FRunning := False;
-  FLogLines := TStringList.Create();
-  FillChar(FStatus, SizeOf(FStatus), 0);
+  FLogLines := TList<string>.Create();
+  ClearLocalBlaiseStatus(FStatus);
+end;
 
+procedure TBlaiseUpdaterWindow.AfterConstruction();
+begin
+  inherited AfterConstruction();
   SetupUI();
   PopulateInputsFromConfig();
   UpdateThemeButtonLabel();
@@ -111,7 +116,7 @@ begin
 
   FtApp().SetTimer(50, @HandleAppTimer);
 
-  if AAutoCheck then
+  if FAutoCheck then
     StartStatusCheck(False);
 end;
 
@@ -119,20 +124,29 @@ destructor TBlaiseUpdaterWindow.Destroy();
 begin
   FtApp().ClearTimer();
   StopAndFreeWorker();
-  if FLogLines <> nil then
-    FreeAndNil(FLogLines);
+  FLogLines := nil;
   inherited Destroy();
 end;
 
-procedure TBlaiseUpdaterWindow.DoMouseDown(AX, AY, AButton: Integer);
+procedure TBlaiseUpdaterWindow.DoMouseDown(AX, AY, AButton: Int32);
 var
-  wx, wy: Integer;
+  wx, wy: Int32;
 begin
   inherited DoMouseDown(AX, AY, AButton);
   if (AButton = 1) and (AY <= 56) then
   begin
     GetPosition(wx, wy);
     BeginWindowMove(wx + AX, wy + AY);
+  end;
+end;
+
+function TBlaiseUpdaterWindow.DoClose(): Boolean;
+begin
+  Result := inherited DoClose();
+  if Result then
+  begin
+    FtApp().ClearTimer();
+    StopAndFreeWorker();
   end;
 end;
 
@@ -372,9 +386,9 @@ begin
   end;
 end;
 
-procedure TBlaiseUpdaterWindow.SetPhaseAndProgress(APhase: TUpdaterPhase; AProgress: Double);
+procedure TBlaiseUpdaterWindow.SetPhaseAndProgress(APhase: TUpdaterPhase; AProgress: Float64);
 var
-  clamped: Double;
+  clamped: Float64;
 begin
   FCurrentPhase := APhase;
   if FLblPhaseStatus <> nil then
@@ -389,10 +403,26 @@ begin
   end;
 end;
 
+function TBlaiseUpdaterWindow.JoinLogLines(): string;
+var
+  sb: TStringBuilder;
+  i: Int32;
+begin
+  if (FLogLines = nil) or (FLogLines.Count = 0) then Exit('');
+  sb := TStringBuilder.Create();
+  for i := 0 to FLogLines.Count - 1 do
+  begin
+    if i > 0 then
+      sb.Append(LineEnding);
+    sb.Append(FLogLines[i]);
+  end;
+  Result := sb.ToString();
+end;
+
 procedure TBlaiseUpdaterWindow.FlushLogView();
 begin
   if (FLogLines = nil) or (FTxtLog = nil) then Exit;
-  FTxtLog.Text := FLogLines.Text;
+  FTxtLog.Text := JoinLogLines();
   if FTxtLog.ContentHeight > FTxtLog.Height then
     FTxtLog.SetScrollPos(0.0, FTxtLog.ContentHeight - FTxtLog.Height);
   Invalidate();
@@ -422,7 +452,7 @@ begin
   begin
     FActiveWorker.RequestAbort();
     FActiveWorker.WaitFor();
-    FreeAndNil(FActiveWorker);
+    FActiveWorker := nil;
   end;
   FRunning := False;
 end;
@@ -430,8 +460,9 @@ end;
 procedure TBlaiseUpdaterWindow.DrainWorkerEvents();
 var
   events: TUpdaterEventArray;
-  i: Integer;
+  i: Int32;
   logDirty: Boolean;
+  doneProgress: Float64;
 begin
   if FActiveWorker = nil then Exit;
 
@@ -439,7 +470,7 @@ begin
   if Length(events) = 0 then
   begin
     if (not FRunning) and FActiveWorker.Finished then
-      FreeAndNil(FActiveWorker);
+      FActiveWorker := nil;
     Exit;
   end;
 
@@ -481,7 +512,11 @@ begin
         begin
           FStatus := events[i].Status;
           RenderStatusLabels(FStatus, True);
-          SetPhaseAndProgress(events[i].Phase, IfThen(events[i].Success, 1.0, -1.0));
+          if events[i].Success then
+            doneProgress := 1.0
+          else
+            doneProgress := -1.0;
+          SetPhaseAndProgress(events[i].Phase, doneProgress);
           FRunning := False;
           UpdateActionButtonsState();
           Invalidate();
@@ -493,7 +528,7 @@ begin
     FlushLogView();
 
   if (not FRunning) and (FActiveWorker <> nil) and FActiveWorker.Finished then
-    FreeAndNil(FActiveWorker);
+    FActiveWorker := nil;
 end;
 
 procedure TBlaiseUpdaterWindow.HandleAppTimer(Sender: TObject);

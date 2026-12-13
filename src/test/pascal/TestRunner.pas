@@ -3,25 +3,12 @@
 
 program TestRunner;
 
-{$mode objfpc}{$H+}
-
 uses
-  {$IFDEF UNIX}
-  cthreads,
-  {$ENDIF}
-  Classes, SysUtils, fpcunit, testregistry, consoletestrunner,
+  Classes, SysUtils,
+  blaise.testing, blaise.testing.runner.text,
   BlaiseUpdater.Model.Test,
   BlaiseUpdater.Window.Test;
 
-var
-  Application: TTestRunner;
-
 begin
-  Application := TTestRunner.Create(nil);
-  try
-    Application.Initialize();
-    Application.Run();
-  finally
-    Application.Free();
-  end;
+  Halt(RunAll());
 end.
