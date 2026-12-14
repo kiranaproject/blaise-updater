@@ -1,0 +1,63 @@
+import "./UpdaterMetrics.mjs" as Metrics
+import "./UpdaterCard.ftml"
+
+UpdaterCard {
+  height: 46;
+
+  SegmentedControl {
+    id: segTarget;
+    anchors.left: parent.left;
+    anchors.leftMargin: Metrics.CARD_PAD_X;
+    anchors.verticalCenter: parent.verticalCenter;
+    width: 330;
+    height: 28;
+    items: "Blaise Compiler, BlaiseUI, Hexagram";
+  }
+
+  Label {
+    id: lblBatchTargets;
+    anchors.right: chkIncludeBlaise.left;
+    anchors.rightMargin: 10;
+    anchors.verticalCenter: parent.verticalCenter;
+    width: 64;
+    height: 20;
+    text: "Include:";
+    font: "Sans 10";
+    styleClass: "dim";
+    alignment: "right";
+    selectable: false;
+  }
+
+  CheckBox {
+    id: chkIncludeBlaise;
+    anchors.right: chkIncludeBlaiseUI.left;
+    anchors.rightMargin: 10;
+    anchors.verticalCenter: parent.verticalCenter;
+    width: 72;
+    height: 24;
+    text: "Blaise";
+    checked: true;
+  }
+
+  CheckBox {
+    id: chkIncludeBlaiseUI;
+    anchors.right: chkIncludeHexagram.left;
+    anchors.rightMargin: 10;
+    anchors.verticalCenter: parent.verticalCenter;
+    width: 86;
+    height: 24;
+    text: "BlaiseUI";
+    checked: true;
+  }
+
+  CheckBox {
+    id: chkIncludeHexagram;
+    anchors.right: parent.right;
+    anchors.rightMargin: Metrics.CARD_PAD_X;
+    anchors.verticalCenter: parent.verticalCenter;
+    width: 96;
+    height: 24;
+    text: "Hexagram";
+    checked: true;
+  }
+}

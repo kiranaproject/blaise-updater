@@ -148,8 +148,8 @@ UpdaterCard {
   Label {
     id: lblBinDir;
     anchors.verticalCenter: lblTargetRef.verticalCenter;
-    anchors.left: txtSeedTag.right;
-    anchors.leftMargin: 14;
+    anchors.right: txtBinDir.left;
+    anchors.rightMargin: 6;
     width: 68;
     height: 20;
     text: "Bin Dir";
@@ -160,10 +160,9 @@ UpdaterCard {
   TextInput {
     id: txtBinDir;
     anchors.verticalCenter: lblTargetRef.verticalCenter;
-    anchors.left: lblBinDir.right;
-    anchors.leftMargin: 6;
     anchors.right: parent.right;
     anchors.rightMargin: Metrics.CARD_PAD_X;
+    width: 220;
     height: Metrics.INPUT_HEIGHT;
     placeholder: "~/.local/bin";
   }

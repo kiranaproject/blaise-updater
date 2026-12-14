@@ -10,6 +10,12 @@ uses
   Json.Types, Json.Reader, Floria.Toolkit.Types;
 
 type
+  TUpdaterTarget = (
+    utBlaise,
+    utBlaiseUI,
+    utHexagram
+  );
+
   TUpdaterPhase = (
     upIdle,
     upChecking,
@@ -20,12 +26,30 @@ type
     upStageCompiler,
     upFixpointCheck,
     upInstallSymlinks,
+    upBuildBlaiseUI,
+    upTestBlaiseUI,
+    upBuildHexagram,
+    upTestHexagram,
+    upInstallHexagram,
     upCompleted,
     upFailed,
     upAborted
   );
 
+  TComponentRepoConfig = record
+    Enabled        : Boolean;
+    WorkspaceDir   : string;
+    RepoUrl        : string;
+    Branch         : string;
+    TargetRef      : string;
+    LastBuiltSha   : string;
+    RunTests       : Boolean;
+    NoIncremental  : Boolean;
+    InstallSymlinks: Boolean;
+  end;
+
   TUpdaterConfig = record
+    BlaiseEnabled        : Boolean;
     WorkspaceDir         : string;
     RepoUrl              : string;
     Branch               : string;
@@ -38,6 +62,8 @@ type
     InstallSymlinks      : Boolean;
     PasbuildBuildCompiler: Boolean;
     DryRun               : Boolean;
+    BlaiseUI             : TComponentRepoConfig;
+    Hexagram             : TComponentRepoConfig;
   end;
 
   TRemoteReleaseInfo = record
@@ -49,6 +75,7 @@ type
   end;
 
   TLocalBlaiseStatus = record
+    Target               : TUpdaterTarget;
     WorkspaceExists      : Boolean;
     IsGitRepo            : Boolean;
     CurrentBranch        : string;
@@ -62,6 +89,8 @@ type
     ActiveBinaryVersion  : string;
     CompilerTargetBinary : string;
     AvailableSeedTags    : string;
+    ProjectVersion       : string;
+    DependencySummary    : string;
     RemoteLatestTag      : string;
     RemoteTarballUrl     : string;
     RemoteHeadShort      : string;
@@ -72,9 +101,22 @@ type
     ErrorMessage         : string;
   end;
 
+  TAllTargetStatus = record
+    Items: array[0..2] of TLocalBlaiseStatus;
+  end;
+
 function DefaultConfigIniPath(): string;
 function DefaultUpdaterConfig(): TUpdaterConfig;
 procedure ClearLocalBlaiseStatus(out AStatus: TLocalBlaiseStatus);
+procedure ClearAllTargetStatus(out AAll: TAllTargetStatus);
+function TargetName(ATarget: TUpdaterTarget): string;
+function TargetShortName(ATarget: TUpdaterTarget): string;
+function TargetSectionKey(ATarget: TUpdaterTarget): string;
+function GetTargetEnabled(const AConfig: TUpdaterConfig; ATarget: TUpdaterTarget): Boolean;
+procedure SetTargetEnabled(var AConfig: TUpdaterConfig; ATarget: TUpdaterTarget; AEnabled: Boolean);
+function GetTargetRepoView(const AConfig: TUpdaterConfig; ATarget: TUpdaterTarget): TComponentRepoConfig;
+procedure SetTargetRepoView(var AConfig: TUpdaterConfig; ATarget: TUpdaterTarget; const AView: TComponentRepoConfig);
+function ReadProjectXmlVersion(const AWorkspaceDir: string): string;
 function LoadUpdaterConfig(const AIniPath: string = ''): TUpdaterConfig;
 procedure SaveUpdaterConfig(const AConfig: TUpdaterConfig; const AIniPath: string = '');
 function ValidateUpdaterConfig(const AConfig: TUpdaterConfig; out AError: string): Boolean;
@@ -96,6 +138,7 @@ implementation
 
 procedure ClearLocalBlaiseStatus(out AStatus: TLocalBlaiseStatus);
 begin
+  AStatus.Target := utBlaise;
   AStatus.WorkspaceExists := False;
   AStatus.IsGitRepo := False;
   AStatus.CurrentBranch := '';
@@ -109,6 +152,8 @@ begin
   AStatus.ActiveBinaryVersion := '';
   AStatus.CompilerTargetBinary := '';
   AStatus.AvailableSeedTags := '';
+  AStatus.ProjectVersion := '';
+  AStatus.DependencySummary := '';
   AStatus.RemoteLatestTag := '';
   AStatus.RemoteTarballUrl := '';
   AStatus.RemoteHeadShort := '';
@@ -117,6 +162,138 @@ begin
   AStatus.UpdateAvailable := False;
   AStatus.PasbuildPath := '';
   AStatus.ErrorMessage := '';
+end;
+
+procedure ClearAllTargetStatus(out AAll: TAllTargetStatus);
+var
+  i: Int32;
+begin
+  for i := 0 to 2 do
+  begin
+    ClearLocalBlaiseStatus(AAll.Items[i]);
+    AAll.Items[i].Target := TUpdaterTarget(i);
+  end;
+end;
+
+function TargetName(ATarget: TUpdaterTarget): string;
+begin
+  case ATarget of
+    utBlaise:   Result := 'Blaise Compiler';
+    utBlaiseUI: Result := 'BlaiseUI';
+    utHexagram: Result := 'Hexagram IDE';
+  else
+    Result := 'Blaise Compiler';
+  end;
+end;
+
+function TargetShortName(ATarget: TUpdaterTarget): string;
+begin
+  case ATarget of
+    utBlaise:   Result := 'Blaise';
+    utBlaiseUI: Result := 'BlaiseUI';
+    utHexagram: Result := 'Hexagram';
+  else
+    Result := 'Blaise';
+  end;
+end;
+
+function TargetSectionKey(ATarget: TUpdaterTarget): string;
+begin
+  case ATarget of
+    utBlaise:   Result := 'blaise';
+    utBlaiseUI: Result := 'blaiseui';
+    utHexagram: Result := 'hexagram';
+  else
+    Result := 'blaise';
+  end;
+end;
+
+function GetTargetEnabled(const AConfig: TUpdaterConfig; ATarget: TUpdaterTarget): Boolean;
+begin
+  case ATarget of
+    utBlaise:   Result := AConfig.BlaiseEnabled;
+    utBlaiseUI: Result := AConfig.BlaiseUI.Enabled;
+    utHexagram: Result := AConfig.Hexagram.Enabled;
+  else
+    Result := False;
+  end;
+end;
+
+procedure SetTargetEnabled(var AConfig: TUpdaterConfig; ATarget: TUpdaterTarget; AEnabled: Boolean);
+begin
+  case ATarget of
+    utBlaise:   AConfig.BlaiseEnabled := AEnabled;
+    utBlaiseUI: AConfig.BlaiseUI.Enabled := AEnabled;
+    utHexagram: AConfig.Hexagram.Enabled := AEnabled;
+  end;
+end;
+
+function GetTargetRepoView(const AConfig: TUpdaterConfig; ATarget: TUpdaterTarget): TComponentRepoConfig;
+begin
+  case ATarget of
+    utBlaiseUI: Result := AConfig.BlaiseUI;
+    utHexagram: Result := AConfig.Hexagram;
+  else
+    begin
+      Result.Enabled := AConfig.BlaiseEnabled;
+      Result.WorkspaceDir := AConfig.WorkspaceDir;
+      Result.RepoUrl := AConfig.RepoUrl;
+      Result.Branch := AConfig.Branch;
+      Result.TargetRef := AConfig.TargetRef;
+      Result.LastBuiltSha := AConfig.LastBuiltSha;
+      Result.RunTests := False;
+      Result.NoIncremental := False;
+      Result.InstallSymlinks := AConfig.InstallSymlinks;
+    end;
+  end;
+end;
+
+procedure SetTargetRepoView(var AConfig: TUpdaterConfig; ATarget: TUpdaterTarget; const AView: TComponentRepoConfig);
+begin
+  case ATarget of
+    utBlaiseUI:
+      AConfig.BlaiseUI := AView;
+    utHexagram:
+      AConfig.Hexagram := AView;
+  else
+    begin
+      AConfig.BlaiseEnabled := AView.Enabled;
+      AConfig.WorkspaceDir := AView.WorkspaceDir;
+      AConfig.RepoUrl := AView.RepoUrl;
+      AConfig.Branch := AView.Branch;
+      AConfig.TargetRef := AView.TargetRef;
+      AConfig.LastBuiltSha := AView.LastBuiltSha;
+      AConfig.InstallSymlinks := AView.InstallSymlinks;
+    end;
+  end;
+end;
+
+function ReadProjectXmlVersion(const AWorkspaceDir: string): string;
+var
+  xmlPath, content, lowerContent: string;
+  pStart, pEnd, pLimit: Int32;
+begin
+  Result := '';
+  if Trim(AWorkspaceDir) = '' then Exit;
+  xmlPath := IncludeTrailingPathDelimiter(ExpandHomePath(AWorkspaceDir)) + 'project.xml';
+  if not FileExists(xmlPath) then Exit;
+  try
+    content := FtReadTextFile(xmlPath);
+  except
+    Exit;
+  end;
+
+  lowerContent := LowerCase(content);
+  pStart := Pos('<version>', lowerContent);
+  if pStart < 0 then Exit;
+  // Ignore <version> tags inside <dependencies> or <compilers> if root version is missing
+  pLimit := Pos('<dependencies>', lowerContent);
+  if (pLimit >= 0) and (pStart > pLimit) then Exit;
+
+  pStart := pStart + 9;
+  pEnd := Pos('</version>', Copy(lowerContent, pStart, Length(lowerContent) - pStart));
+  if pEnd < 0 then Exit;
+  Result := Trim(Copy(content, pStart, pEnd));
 end;
 
 function ExpandHomePath(const APath: string): string;
@@ -153,6 +330,7 @@ var
   homeDir: string;
 begin
   homeDir := IncludeTrailingPathDelimiter(GetEnvironmentVariable('HOME'));
+  Result.BlaiseEnabled := True;
   Result.WorkspaceDir := homeDir + 'blaise/files';
   Result.RepoUrl := 'https://github.com/graemeg/blaise.git';
   Result.Branch := 'master';
@@ -165,6 +343,26 @@ begin
   Result.InstallSymlinks := True;
   Result.PasbuildBuildCompiler := True;
   Result.DryRun := False;
+
+  Result.BlaiseUI.Enabled := True;
+  Result.BlaiseUI.WorkspaceDir := homeDir + 'blaise/BlaiseUI';
+  Result.BlaiseUI.RepoUrl := 'https://github.com/graemeg/BlaiseUI.git';
+  Result.BlaiseUI.Branch := 'master';
+  Result.BlaiseUI.TargetRef := 'HEAD';
+  Result.BlaiseUI.LastBuiltSha := '';
+  Result.BlaiseUI.RunTests := False;
+  Result.BlaiseUI.NoIncremental := False;
+  Result.BlaiseUI.InstallSymlinks := False;
+
+  Result.Hexagram.Enabled := True;
+  Result.Hexagram.WorkspaceDir := homeDir + 'blaise/hexagram';
+  Result.Hexagram.RepoUrl := 'https://github.com/graemeg/hexagram.git';
+  Result.Hexagram.Branch := 'master';
+  Result.Hexagram.TargetRef := 'HEAD';
+  Result.Hexagram.LastBuiltSha := '';
+  Result.Hexagram.RunTests := False;
+  Result.Hexagram.NoIncremental := False;
+  Result.Hexagram.InstallSymlinks := True;
 end;
 
 function ParseIniBool(const AVal: string; ADefault: Boolean): Boolean;
@@ -178,6 +376,28 @@ begin
     Result := False
   else
     Result := ADefault;
+end;
+
+procedure ApplyComponentIniKey(var ACfg: TComponentRepoConfig; const AKey, AVal: string);
+begin
+  if AKey = 'enabled' then
+    ACfg.Enabled := ParseIniBool(AVal, ACfg.Enabled)
+  else if AKey = 'workspacedir' then
+    ACfg.WorkspaceDir := ExpandHomePath(AVal)
+  else if AKey = 'repourl' then
+    ACfg.RepoUrl := AVal
+  else if AKey = 'branch' then
+    ACfg.Branch := AVal
+  else if AKey = 'targetref' then
+    ACfg.TargetRef := AVal
+  else if AKey = 'lastbuiltsha' then
+    ACfg.LastBuiltSha := AVal
+  else if AKey = 'runtests' then
+    ACfg.RunTests := ParseIniBool(AVal, ACfg.RunTests)
+  else if AKey = 'noincremental' then
+    ACfg.NoIncremental := ParseIniBool(AVal, ACfg.NoIncremental)
+  else if AKey = 'installsymlinks' then
+    ACfg.InstallSymlinks := ParseIniBool(AVal, ACfg.InstallSymlinks);
 end;
 
 function LoadUpdaterConfig(const AIniPath: string): TUpdaterConfig;
@@ -244,7 +464,9 @@ begin
     end
     else if section = 'options' then
     begin
-      if key = 'fastdirectfirst' then
+      if key = 'blaiseenabled' then
+        Result.BlaiseEnabled := ParseIniBool(val, Result.BlaiseEnabled)
+      else if key = 'fastdirectfirst' then
         Result.FastDirectFirst := ParseIniBool(val, Result.FastDirectFirst)
       else if key = 'verifyfixpoint' then
         Result.VerifyFixpoint := ParseIniBool(val, Result.VerifyFixpoint)
@@ -252,7 +474,11 @@ begin
         Result.InstallSymlinks := ParseIniBool(val, Result.InstallSymlinks)
       else if key = 'pasbuildbuildcompiler' then
         Result.PasbuildBuildCompiler := ParseIniBool(val, Result.PasbuildBuildCompiler);
-    end;
+    end
+    else if section = 'blaiseui' then
+      ApplyComponentIniKey(Result.BlaiseUI, key, val)
+    else if section = 'hexagram' then
+      ApplyComponentIniKey(Result.Hexagram, key, val);
   end;
 end;
 
@@ -262,6 +488,22 @@ begin
     Result := '1'
   else
     Result := '0';
+end;
+
+procedure AppendComponentIniSection(ASb: TStringBuilder; const ASection: string;
+  const ACfg: TComponentRepoConfig; AHasSymlinks: Boolean);
+begin
+  ASb.Append(LineEnding + '[' + ASection + ']' + LineEnding);
+  ASb.Append('Enabled=' + FormatIniBool(ACfg.Enabled) + LineEnding);
+  ASb.Append('WorkspaceDir=' + ACfg.WorkspaceDir + LineEnding);
+  ASb.Append('RepoUrl=' + ACfg.RepoUrl + LineEnding);
+  ASb.Append('Branch=' + ACfg.Branch + LineEnding);
+  ASb.Append('TargetRef=' + ACfg.TargetRef + LineEnding);
+  ASb.Append('LastBuiltSha=' + ACfg.LastBuiltSha + LineEnding);
+  ASb.Append('RunTests=' + FormatIniBool(ACfg.RunTests) + LineEnding);
+  ASb.Append('NoIncremental=' + FormatIniBool(ACfg.NoIncremental) + LineEnding);
+  if AHasSymlinks then
+    ASb.Append('InstallSymlinks=' + FormatIniBool(ACfg.InstallSymlinks) + LineEnding);
 end;
 
 procedure SaveUpdaterConfig(const AConfig: TUpdaterConfig; const AIniPath: string);
@@ -288,33 +530,63 @@ begin
   sb.Append(LineEnding + '[State]' + LineEnding);
   sb.Append('LastBuiltSha=' + AConfig.LastBuiltSha + LineEnding);
   sb.Append(LineEnding + '[Options]' + LineEnding);
+  sb.Append('BlaiseEnabled=' + FormatIniBool(AConfig.BlaiseEnabled) + LineEnding);
   sb.Append('FastDirectFirst=' + FormatIniBool(AConfig.FastDirectFirst) + LineEnding);
   sb.Append('VerifyFixpoint=' + FormatIniBool(AConfig.VerifyFixpoint) + LineEnding);
   sb.Append('InstallSymlinks=' + FormatIniBool(AConfig.InstallSymlinks) + LineEnding);
   sb.Append('PasbuildBuildCompiler=' + FormatIniBool(AConfig.PasbuildBuildCompiler) + LineEnding);
 
+  AppendComponentIniSection(sb, 'BlaiseUI', AConfig.BlaiseUI, False);
+  AppendComponentIniSection(sb, 'Hexagram', AConfig.Hexagram, True);
+
   FtWriteTextFile(path, sb.ToString());
 end;
 
-function ValidateUpdaterConfig(const AConfig: TUpdaterConfig; out AError: string): Boolean;
+function ValidateTargetRepoView(ATarget: TUpdaterTarget; const AView: TComponentRepoConfig;
+  out AError: string): Boolean;
 begin
   AError := '';
-  if Trim(AConfig.WorkspaceDir) = '' then
+  if not AView.Enabled then Exit(True);
+  if Trim(AView.WorkspaceDir) = '' then
   begin
-    AError := 'Workspace directory is required.';
+    AError := TargetShortName(ATarget) + ': Workspace directory is required.';
     Exit(False);
   end;
-  if Trim(AConfig.RepoUrl) = '' then
+  if Trim(AView.RepoUrl) = '' then
   begin
-    AError := 'Git repository URL is required.';
+    AError := TargetShortName(ATarget) + ': Git repository URL is required.';
     Exit(False);
   end;
-  if Trim(AConfig.Branch) = '' then
+  if Trim(AView.Branch) = '' then
   begin
-    AError := 'Target git branch is required.';
+    AError := TargetShortName(ATarget) + ': Target git branch is required.';
     Exit(False);
   end;
-  if AConfig.InstallSymlinks and (Trim(AConfig.BinInstallDir) = '') then
+  Result := True;
+end;
+
+function ValidateUpdaterConfig(const AConfig: TUpdaterConfig; out AError: string): Boolean;
+var
+  t: TUpdaterTarget;
+  view: TComponentRepoConfig;
+begin
+  AError := '';
+  if (not AConfig.BlaiseEnabled) and (not AConfig.BlaiseUI.Enabled) and (not AConfig.Hexagram.Enabled) then
+  begin
+    AError := 'Select at least one component to update or build.';
+    Exit(False);
+  end;
+
+  for t := Low(TUpdaterTarget) to High(TUpdaterTarget) do
+  begin
+    view := GetTargetRepoView(AConfig, t);
+    if not ValidateTargetRepoView(t, view, AError) then
+      Exit(False);
+  end;
+
+  if ((AConfig.BlaiseEnabled and AConfig.InstallSymlinks) or
+      (AConfig.Hexagram.Enabled and AConfig.Hexagram.InstallSymlinks)) and
+     (Trim(AConfig.BinInstallDir) = '') then
   begin
     AError := 'Binary install directory is required when symlinking is enabled.';
     Exit(False);
@@ -570,7 +842,12 @@ begin
     upStageCompiler:    Result := 'Building compiler target binary...';
     upFixpointCheck:    Result := 'Verifying self-hosting binary fixpoint (stage-2 == stage-3)...';
     upInstallSymlinks:  Result := 'Configuring blaise.cfg and installing binary links...';
-    upCompleted:        Result := 'Blaise compiler updated and verified.';
+    upBuildBlaiseUI:    Result := 'Building and installing BlaiseUI packages...';
+    upTestBlaiseUI:     Result := 'Running BlaiseUI test suite...';
+    upBuildHexagram:    Result := 'Compiling Hexagram IDE and CLI...';
+    upTestHexagram:     Result := 'Running Hexagram test suite...';
+    upInstallHexagram:  Result := 'Installing Hexagram symlinks...';
+    upCompleted:        Result := 'Selected toolchain components updated and verified.';
     upFailed:           Result := 'Update failed. Review log details below.';
     upAborted:          Result := 'Update aborted by user.';
   else

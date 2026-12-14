@@ -5,8 +5,8 @@ unit BlaiseUpdater.Model.Test;
 
 interface
 
-uses
-  Classes, SysUtils, Math, blaise.testing,
+  uses
+  Classes, SysUtils, Math, blaise.testing, IO.Files,
   Floria.Toolkit.Types,
   BlaiseUpdater.Model, BlaiseUpdater.Worker;
 
@@ -20,6 +20,7 @@ type
     procedure TestParseBootstrapAndInstalledLines();
     procedure TestSelfContainedCfgAndPlatform();
     procedure TestInspectMissingAndExistingWorkspace();
+    procedure TestReadProjectXmlAndInspectMultiTargets();
   end;
 
 implementation
@@ -44,6 +45,26 @@ begin
     cfg.VerifyFixpoint := False;
     cfg.InstallSymlinks := False;
     cfg.PasbuildBuildCompiler := False;
+    cfg.BlaiseEnabled := False;
+
+    cfg.BlaiseUI.Enabled := True;
+    cfg.BlaiseUI.WorkspaceDir := '/tmp/blaiseui_ws_test';
+    cfg.BlaiseUI.RepoUrl := 'https://github.com/example/BlaiseUI.git';
+    cfg.BlaiseUI.Branch := 'next';
+    cfg.BlaiseUI.TargetRef := 'v0.2';
+    cfg.BlaiseUI.LastBuiltSha := '11112222';
+    cfg.BlaiseUI.RunTests := True;
+    cfg.BlaiseUI.NoIncremental := True;
+
+    cfg.Hexagram.Enabled := False;
+    cfg.Hexagram.WorkspaceDir := '/tmp/hexagram_ws_test';
+    cfg.Hexagram.RepoUrl := 'https://github.com/example/hexagram.git';
+    cfg.Hexagram.Branch := 'main';
+    cfg.Hexagram.TargetRef := 'abc999';
+    cfg.Hexagram.LastBuiltSha := '33334444';
+    cfg.Hexagram.RunTests := True;
+    cfg.Hexagram.NoIncremental := True;
+    cfg.Hexagram.InstallSymlinks := False;
 
     SaveUpdaterConfig(cfg, tmpIni);
     loaded := LoadUpdaterConfig(tmpIni);
@@ -54,10 +75,30 @@ begin
     AssertEquals('TargetRef preserved', cfg.TargetRef, loaded.TargetRef);
     AssertEquals('SeedReleaseTag preserved', cfg.SeedReleaseTag, loaded.SeedReleaseTag);
     AssertEquals('LastBuiltSha preserved', cfg.LastBuiltSha, loaded.LastBuiltSha);
+    AssertFalse('BlaiseEnabled preserved', loaded.BlaiseEnabled);
     AssertFalse('FastDirectFirst preserved', loaded.FastDirectFirst);
     AssertFalse('VerifyFixpoint preserved', loaded.VerifyFixpoint);
     AssertFalse('InstallSymlinks preserved', loaded.InstallSymlinks);
     AssertFalse('PasbuildBuildCompiler preserved', loaded.PasbuildBuildCompiler);
+
+    AssertTrue('BlaiseUI.Enabled preserved', loaded.BlaiseUI.Enabled);
+    AssertEquals('BlaiseUI.WorkspaceDir preserved', cfg.BlaiseUI.WorkspaceDir, loaded.BlaiseUI.WorkspaceDir);
+    AssertEquals('BlaiseUI.RepoUrl preserved', cfg.BlaiseUI.RepoUrl, loaded.BlaiseUI.RepoUrl);
+    AssertEquals('BlaiseUI.Branch preserved', cfg.BlaiseUI.Branch, loaded.BlaiseUI.Branch);
+    AssertEquals('BlaiseUI.TargetRef preserved', cfg.BlaiseUI.TargetRef, loaded.BlaiseUI.TargetRef);
+    AssertEquals('BlaiseUI.LastBuiltSha preserved', cfg.BlaiseUI.LastBuiltSha, loaded.BlaiseUI.LastBuiltSha);
+    AssertTrue('BlaiseUI.RunTests preserved', loaded.BlaiseUI.RunTests);
+    AssertTrue('BlaiseUI.NoIncremental preserved', loaded.BlaiseUI.NoIncremental);
+
+    AssertFalse('Hexagram.Enabled preserved', loaded.Hexagram.Enabled);
+    AssertEquals('Hexagram.WorkspaceDir preserved', cfg.Hexagram.WorkspaceDir, loaded.Hexagram.WorkspaceDir);
+    AssertEquals('Hexagram.RepoUrl preserved', cfg.Hexagram.RepoUrl, loaded.Hexagram.RepoUrl);
+    AssertEquals('Hexagram.Branch preserved', cfg.Hexagram.Branch, loaded.Hexagram.Branch);
+    AssertEquals('Hexagram.TargetRef preserved', cfg.Hexagram.TargetRef, loaded.Hexagram.TargetRef);
+    AssertEquals('Hexagram.LastBuiltSha preserved', cfg.Hexagram.LastBuiltSha, loaded.Hexagram.LastBuiltSha);
+    AssertTrue('Hexagram.RunTests preserved', loaded.Hexagram.RunTests);
+    AssertTrue('Hexagram.NoIncremental preserved', loaded.Hexagram.NoIncremental);
+    AssertFalse('Hexagram.InstallSymlinks preserved', loaded.Hexagram.InstallSymlinks);
   finally
     if FileExists(tmpIni) then
       DeleteFile(tmpIni);
@@ -86,7 +127,26 @@ begin
   AssertFalse('Empty bin dir fails when symlinks enabled', ValidateUpdaterConfig(cfg, err));
 
   cfg.InstallSymlinks := False;
+  cfg.Hexagram.InstallSymlinks := False;
   AssertTrue('Empty bin dir allowed when symlinks disabled', ValidateUpdaterConfig(cfg, err));
+
+  cfg := DefaultUpdaterConfig();
+  cfg.BlaiseEnabled := False;
+  cfg.BlaiseUI.Enabled := False;
+  cfg.Hexagram.Enabled := False;
+  AssertFalse('No targets enabled fails', ValidateUpdaterConfig(cfg, err));
+
+  cfg := DefaultUpdaterConfig();
+  cfg.BlaiseEnabled := False;
+  cfg.WorkspaceDir := '';
+  cfg.BlaiseUI.Enabled := True;
+  cfg.Hexagram.Enabled := False;
+  AssertTrue('Disabled Blaise empty workspace ignored when BlaiseUI enabled', ValidateUpdaterConfig(cfg, err));
+
+  cfg.Hexagram.Enabled := True;
+  cfg.Hexagram.InstallSymlinks := True;
+  cfg.BinInstallDir := '';
+  AssertFalse('Hexagram symlinks still requires BinInstallDir', ValidateUpdaterConfig(cfg, err));
 end;
 
 procedure TBlaiseUpdaterModelTest.TestParseGitHubReleaseJson();
@@ -193,6 +253,58 @@ begin
   AssertFalse('Missing workspace reported cleanly', st.WorkspaceExists);
   AssertFalse('Missing git repo reported cleanly', st.IsGitRepo);
   AssertEquals('No active binary in missing dir', '', st.ActiveBinaryPath);
+end;
+
+procedure TBlaiseUpdaterModelTest.TestReadProjectXmlAndInspectMultiTargets();
+var
+  tmpRoot, buiDir, hexDir, appDir, cliDir: string;
+  cfg: TUpdaterConfig;
+  allSt: TAllTargetStatus;
+begin
+  tmpRoot := Format('/tmp/bu_multi_test_%d', [libc_getpid()]);
+  buiDir := tmpRoot + '/BlaiseUI';
+  hexDir := tmpRoot + '/hexagram';
+  appDir := hexDir + '/app/target';
+  cliDir := hexDir + '/cli/target';
+  ForceDirectories(buiDir);
+  ForceDirectories(appDir);
+  ForceDirectories(cliDir);
+  try
+    FtWriteTextFile(buiDir + '/project.xml',
+      '<?xml version="1.0"?>' + LineEnding +
+      '<project>' + LineEnding +
+      '  <name>blaiseui</name>' + LineEnding +
+      '  <version>0.2.0-SNAPSHOT</version>' + LineEnding +
+      '</project>' + LineEnding);
+    FtWriteTextFile(hexDir + '/project.xml',
+      '<?xml version="1.0"?>' + LineEnding +
+      '<project>' + LineEnding +
+      '  <name>hexagram</name>' + LineEnding +
+      '  <version>0.2.0-SNAPSHOT</version>' + LineEnding +
+      '  <dependencies><dependency><version>9.9.9</version></dependency></dependencies>' + LineEnding +
+      '</project>' + LineEnding);
+    FtWriteTextFile(appDir + '/hexagram', '#!/bin/sh' + LineEnding);
+    SetPermissions(appDir + '/hexagram', $1ED);
+    FtWriteTextFile(cliDir + '/hexagram-cli', '#!/bin/sh' + LineEnding);
+    SetPermissions(cliDir + '/hexagram-cli', $1ED);
+
+    AssertEquals('Reads BlaiseUI version', '0.2.0-SNAPSHOT', ReadProjectXmlVersion(buiDir));
+    AssertEquals('Reads Hexagram root version', '0.2.0-SNAPSHOT', ReadProjectXmlVersion(hexDir));
+
+    cfg := DefaultUpdaterConfig();
+    cfg.WorkspaceDir := '/tmp/nonexistent_blaise_ws_999999';
+    cfg.BlaiseUI.WorkspaceDir := buiDir;
+    cfg.Hexagram.WorkspaceDir := hexDir;
+    allSt := InspectAllTargetsStatus(cfg);
+
+    AssertTrue('BlaiseUI dir exists', allSt.Items[Ord(utBlaiseUI)].WorkspaceExists);
+    AssertEquals('BlaiseUI project version inspected', '0.2.0-SNAPSHOT', allSt.Items[Ord(utBlaiseUI)].ProjectVersion);
+    AssertTrue('Hexagram dir exists', allSt.Items[Ord(utHexagram)].WorkspaceExists);
+    AssertEquals('Hexagram active binary detected', appDir + '/hexagram', allSt.Items[Ord(utHexagram)].ActiveBinaryPath);
+    AssertTrue('Hexagram notes cli', Pos('+ cli', allSt.Items[Ord(utHexagram)].ActiveBinaryVersion) >= 0);
+  finally
+    DeleteDirectoryRecursive(tmpRoot);
+  end;
 end;
 
 initialization

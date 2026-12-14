@@ -16,22 +16,35 @@ type
     FConfig        : TUpdaterConfig;
     FConfigIniPath : string;
     FAutoCheck     : Boolean;
+    FActiveTarget  : TUpdaterTarget;
+    FRemoteChecked : Boolean;
     FStatus        : TLocalBlaiseStatus;
+    FAllStatus     : TAllTargetStatus;
     FCurrentPhase  : TUpdaterPhase;
     FActiveWorker  : TUpdaterThreadBase;
     FRunning       : Boolean;
+    FPopulating    : Boolean;
     FLogLines      : TList<string>;
 
     // UI widgets resolved from FTML
+    FSegTarget          : TFtSegmentedControl;
+    FChkIncludeBlaise   : TFtCheckBox;
+    FChkIncludeBlaiseUI : TFtCheckBox;
+    FChkIncludeHexagram : TFtCheckBox;
+    FLblStatusHeading   : TFtLabel;
+    FLblActiveKey       : TFtLabel;
     FLblLocalValue      : TFtLabel;
     FLblActiveValue     : TFtLabel;
     FLblRemoteValue     : TFtLabel;
+    FLblConfigHeading   : TFtLabel;
     FTxtWorkspaceDir    : TFtTextInput;
     FBtnBrowseWorkspace : TFtButton;
     FTxtRepoUrl         : TFtTextInput;
     FTxtBranch          : TFtTextInput;
     FTxtTargetRef       : TFtTextInput;
+    FLblSeedTag         : TFtLabel;
     FTxtSeedTag         : TFtTextInput;
+    FLblBinDir          : TFtLabel;
     FTxtBinDir          : TFtTextInput;
     FChkFastDirectFirst : TFtCheckBox;
     FChkVerifyFixpoint  : TFtCheckBox;
@@ -60,6 +73,8 @@ type
     procedure StopAndFreeWorker();
 
     procedure HandleAppTimer(Sender: TObject);
+    procedure HandleTargetSelect(Sender: TObject; ASelectedIndex: Int32; const AText: string);
+    procedure HandleIncludeCheckChange(Sender: TObject; AChecked: Boolean);
     procedure HandleBrowseWorkspaceClick(Sender: TObject);
     procedure HandleCheckUpdatesClick(Sender: TObject);
     procedure HandleThemeToggleClick(Sender: TObject);
@@ -78,15 +93,18 @@ type
     procedure AppendLogLine(const ALine: string);
     procedure ClearLog();
     procedure DrainWorkerEvents();
+    procedure SelectTarget(ATarget: TUpdaterTarget);
     procedure StartStatusCheck(AFetchRemote: Boolean);
     procedure StartPipeline(ALocalOnly: Boolean);
     procedure SetDryRun(AValue: Boolean);
     procedure SetDarkMode(AValue: Boolean);
 
+    property ActiveTarget: TUpdaterTarget read FActiveTarget;
     property CurrentPhase: TUpdaterPhase read FCurrentPhase;
     property IsRunning: Boolean read FRunning;
     property Config: TUpdaterConfig read FConfig;
     property LocalStatus: TLocalBlaiseStatus read FStatus;
+    property AllStatus: TAllTargetStatus read FAllStatus;
   end;
 
 implementation
@@ -94,16 +112,20 @@ implementation
 constructor TBlaiseUpdaterWindow.Create(const ACustomIniPath: string; AAutoCheck: Boolean);
 begin
   ApplyBlaiseUpdaterStyles();
-  inherited Create(900, 700, 'Blaise Updater', 'TBlaiseUpdaterWindow');
+  inherited Create(900, 760, 'Blaise Toolchain Updater', 'TBlaiseUpdaterWindow');
 
   FConfigIniPath := ACustomIniPath;
   FAutoCheck := AAutoCheck;
   FConfig := LoadUpdaterConfig(FConfigIniPath);
+  FActiveTarget := utBlaise;
+  FRemoteChecked := False;
   FCurrentPhase := upIdle;
   FActiveWorker := nil;
   FRunning := False;
+  FPopulating := False;
   FLogLines := TList<string>.Create();
   ClearLocalBlaiseStatus(FStatus);
+  ClearAllTargetStatus(FAllStatus);
 end;
 
 procedure TBlaiseUpdaterWindow.AfterConstruction();
@@ -154,6 +176,40 @@ procedure TBlaiseUpdaterWindow.SetupUI();
 var
   w: TFtWidget;
 begin
+  w := FindWidget('segTarget');
+  if w is TFtSegmentedControl then
+  begin
+    FSegTarget := TFtSegmentedControl(w);
+    FSegTarget.OnSelect := @HandleTargetSelect;
+  end;
+
+  w := FindWidget('chkIncludeBlaise');
+  if w is TFtCheckBox then
+  begin
+    FChkIncludeBlaise := TFtCheckBox(w);
+    FChkIncludeBlaise.OnChange := @HandleIncludeCheckChange;
+  end;
+
+  w := FindWidget('chkIncludeBlaiseUI');
+  if w is TFtCheckBox then
+  begin
+    FChkIncludeBlaiseUI := TFtCheckBox(w);
+    FChkIncludeBlaiseUI.OnChange := @HandleIncludeCheckChange;
+  end;
+
+  w := FindWidget('chkIncludeHexagram');
+  if w is TFtCheckBox then
+  begin
+    FChkIncludeHexagram := TFtCheckBox(w);
+    FChkIncludeHexagram.OnChange := @HandleIncludeCheckChange;
+  end;
+
+  w := FindWidget('lblStatusHeading');
+  if w is TFtLabel then FLblStatusHeading := TFtLabel(w);
+
+  w := FindWidget('lblActiveKey');
+  if w is TFtLabel then FLblActiveKey := TFtLabel(w);
+
   w := FindWidget('lblLocalValue');
   if w is TFtLabel then FLblLocalValue := TFtLabel(w);
 
@@ -162,6 +218,9 @@ begin
 
   w := FindWidget('lblRemoteValue');
   if w is TFtLabel then FLblRemoteValue := TFtLabel(w);
+
+  w := FindWidget('lblConfigHeading');
+  if w is TFtLabel then FLblConfigHeading := TFtLabel(w);
 
   w := FindWidget('txtWorkspaceDir');
   if w is TFtTextInput then FTxtWorkspaceDir := TFtTextInput(w);
@@ -182,8 +241,14 @@ begin
   w := FindWidget('txtTargetRef');
   if w is TFtTextInput then FTxtTargetRef := TFtTextInput(w);
 
+  w := FindWidget('lblSeedTag');
+  if w is TFtLabel then FLblSeedTag := TFtLabel(w);
+
   w := FindWidget('txtSeedTag');
   if w is TFtTextInput then FTxtSeedTag := TFtTextInput(w);
+
+  w := FindWidget('lblBinDir');
+  if w is TFtLabel then FLblBinDir := TFtLabel(w);
 
   w := FindWidget('txtBinDir');
   if w is TFtTextInput then FTxtBinDir := TFtTextInput(w);
@@ -265,31 +330,174 @@ begin
 end;
 
 procedure TBlaiseUpdaterWindow.PopulateInputsFromConfig();
+var
+  view: TComponentRepoConfig;
+  showSeed, showBin: Boolean;
 begin
-  if FTxtWorkspaceDir <> nil then FTxtWorkspaceDir.Text := FConfig.WorkspaceDir;
-  if FTxtRepoUrl <> nil then FTxtRepoUrl.Text := FConfig.RepoUrl;
-  if FTxtBranch <> nil then FTxtBranch.Text := FConfig.Branch;
-  if FTxtTargetRef <> nil then FTxtTargetRef.Text := FConfig.TargetRef;
-  if FTxtSeedTag <> nil then FTxtSeedTag.Text := FConfig.SeedReleaseTag;
-  if FTxtBinDir <> nil then FTxtBinDir.Text := FConfig.BinInstallDir;
-  if FChkFastDirectFirst <> nil then FChkFastDirectFirst.Checked := FConfig.FastDirectFirst;
-  if FChkVerifyFixpoint <> nil then FChkVerifyFixpoint.Checked := FConfig.VerifyFixpoint;
-  if FChkInstallSymlinks <> nil then FChkInstallSymlinks.Checked := FConfig.InstallSymlinks;
-  if FChkPasbuildStage <> nil then FChkPasbuildStage.Checked := FConfig.PasbuildBuildCompiler;
+  FPopulating := True;
+  try
+    if (FSegTarget <> nil) and (FSegTarget.SelectedIndex <> Ord(FActiveTarget)) then
+      FSegTarget.SelectedIndex := Ord(FActiveTarget);
+
+  if FChkIncludeBlaise <> nil then FChkIncludeBlaise.Checked := FConfig.BlaiseEnabled;
+  if FChkIncludeBlaiseUI <> nil then FChkIncludeBlaiseUI.Checked := FConfig.BlaiseUI.Enabled;
+  if FChkIncludeHexagram <> nil then FChkIncludeHexagram.Checked := FConfig.Hexagram.Enabled;
+
+  view := GetTargetRepoView(FConfig, FActiveTarget);
+
+  if FLblStatusHeading <> nil then
+    FLblStatusHeading.Text := TargetName(FActiveTarget) + ' — Status';
+  if FLblConfigHeading <> nil then
+    FLblConfigHeading.Text := TargetName(FActiveTarget) + ' — Configuration';
+
+  if FLblActiveKey <> nil then
+  begin
+    case FActiveTarget of
+      utBlaiseUI: FLblActiveKey.Text := 'Installed Pkg:';
+      utHexagram: FLblActiveKey.Text := 'Built Binaries:';
+    else
+      FLblActiveKey.Text := 'Active Binary:';
+    end;
+  end;
+
+  if FTxtWorkspaceDir <> nil then FTxtWorkspaceDir.Text := view.WorkspaceDir;
+  if FTxtRepoUrl <> nil then FTxtRepoUrl.Text := view.RepoUrl;
+  if FTxtBranch <> nil then FTxtBranch.Text := view.Branch;
+  if FTxtTargetRef <> nil then FTxtTargetRef.Text := view.TargetRef;
+
+  showSeed := (FActiveTarget = utBlaise);
+  if FLblSeedTag <> nil then FLblSeedTag.Visible := showSeed;
+  if FTxtSeedTag <> nil then
+  begin
+    FTxtSeedTag.Visible := showSeed;
+    FTxtSeedTag.Text := FConfig.SeedReleaseTag;
+  end;
+
+  showBin := (FActiveTarget = utBlaise) or (FActiveTarget = utHexagram);
+  if FLblBinDir <> nil then FLblBinDir.Visible := showBin;
+  if FTxtBinDir <> nil then
+  begin
+    FTxtBinDir.Visible := showBin;
+    FTxtBinDir.Text := FConfig.BinInstallDir;
+  end;
+
+  case FActiveTarget of
+    utBlaise:
+      begin
+        if FChkFastDirectFirst <> nil then
+        begin
+          FChkFastDirectFirst.Visible := True;
+          FChkFastDirectFirst.Text := 'Try 1-step direct build first';
+          FChkFastDirectFirst.Checked := FConfig.FastDirectFirst;
+        end;
+        if FChkVerifyFixpoint <> nil then
+        begin
+          FChkVerifyFixpoint.Visible := True;
+          FChkVerifyFixpoint.Text := 'Verify Self-Hosting Fixpoint';
+          FChkVerifyFixpoint.Checked := FConfig.VerifyFixpoint;
+        end;
+        if FChkInstallSymlinks <> nil then
+        begin
+          FChkInstallSymlinks.Visible := True;
+          FChkInstallSymlinks.Text := 'Install Symlinks (blaise, pdr)';
+          FChkInstallSymlinks.Checked := FConfig.InstallSymlinks;
+        end;
+        if FChkPasbuildStage <> nil then
+        begin
+          FChkPasbuildStage.Visible := True;
+          FChkPasbuildStage.Text := 'Stage Compiler via PasBuild';
+          FChkPasbuildStage.Checked := FConfig.PasbuildBuildCompiler;
+        end;
+      end;
+
+    utBlaiseUI:
+      begin
+        if FChkFastDirectFirst <> nil then
+        begin
+          FChkFastDirectFirst.Visible := True;
+          FChkFastDirectFirst.Text := 'Run BlaiseUI tests (pasbuild test)';
+          FChkFastDirectFirst.Checked := FConfig.BlaiseUI.RunTests;
+        end;
+        if FChkVerifyFixpoint <> nil then
+        begin
+          FChkVerifyFixpoint.Visible := True;
+          FChkVerifyFixpoint.Text := 'Clean build (--no-incremental)';
+          FChkVerifyFixpoint.Checked := FConfig.BlaiseUI.NoIncremental;
+        end;
+        if FChkInstallSymlinks <> nil then FChkInstallSymlinks.Visible := False;
+        if FChkPasbuildStage <> nil then FChkPasbuildStage.Visible := False;
+      end;
+
+    utHexagram:
+      begin
+        if FChkFastDirectFirst <> nil then
+        begin
+          FChkFastDirectFirst.Visible := True;
+          FChkFastDirectFirst.Text := 'Run Hexagram tests (pasbuild test)';
+          FChkFastDirectFirst.Checked := FConfig.Hexagram.RunTests;
+        end;
+        if FChkVerifyFixpoint <> nil then
+        begin
+          FChkVerifyFixpoint.Visible := True;
+          FChkVerifyFixpoint.Text := 'Clean build (--no-incremental)';
+          FChkVerifyFixpoint.Checked := FConfig.Hexagram.NoIncremental;
+        end;
+        if FChkInstallSymlinks <> nil then
+        begin
+          FChkInstallSymlinks.Visible := True;
+          FChkInstallSymlinks.Text := 'Install Symlinks (hexagram, hexagram-cli)';
+          FChkInstallSymlinks.Checked := FConfig.Hexagram.InstallSymlinks;
+        end;
+        if FChkPasbuildStage <> nil then FChkPasbuildStage.Visible := False;
+      end;
+  end;
+  finally
+    FPopulating := False;
+  end;
 end;
 
 procedure TBlaiseUpdaterWindow.PullConfigFromInputs();
+var
+  view: TComponentRepoConfig;
 begin
-  if FTxtWorkspaceDir <> nil then FConfig.WorkspaceDir := ExpandHomePath(FTxtWorkspaceDir.Text);
-  if FTxtRepoUrl <> nil then FConfig.RepoUrl := Trim(FTxtRepoUrl.Text);
-  if FTxtBranch <> nil then FConfig.Branch := Trim(FTxtBranch.Text);
-  if FTxtTargetRef <> nil then FConfig.TargetRef := Trim(FTxtTargetRef.Text);
-  if FTxtSeedTag <> nil then FConfig.SeedReleaseTag := Trim(FTxtSeedTag.Text);
-  if FTxtBinDir <> nil then FConfig.BinInstallDir := ExpandHomePath(FTxtBinDir.Text);
-  if FChkFastDirectFirst <> nil then FConfig.FastDirectFirst := FChkFastDirectFirst.Checked;
-  if FChkVerifyFixpoint <> nil then FConfig.VerifyFixpoint := FChkVerifyFixpoint.Checked;
-  if FChkInstallSymlinks <> nil then FConfig.InstallSymlinks := FChkInstallSymlinks.Checked;
-  if FChkPasbuildStage <> nil then FConfig.PasbuildBuildCompiler := FChkPasbuildStage.Checked;
+  if FPopulating then Exit;
+  if FChkIncludeBlaise <> nil then FConfig.BlaiseEnabled := FChkIncludeBlaise.Checked;
+  if FChkIncludeBlaiseUI <> nil then FConfig.BlaiseUI.Enabled := FChkIncludeBlaiseUI.Checked;
+  if FChkIncludeHexagram <> nil then FConfig.Hexagram.Enabled := FChkIncludeHexagram.Checked;
+
+  view := GetTargetRepoView(FConfig, FActiveTarget);
+  if FTxtWorkspaceDir <> nil then view.WorkspaceDir := ExpandHomePath(FTxtWorkspaceDir.Text);
+  if FTxtRepoUrl <> nil then view.RepoUrl := Trim(FTxtRepoUrl.Text);
+  if FTxtBranch <> nil then view.Branch := Trim(FTxtBranch.Text);
+  if FTxtTargetRef <> nil then view.TargetRef := Trim(FTxtTargetRef.Text);
+
+  case FActiveTarget of
+    utBlaise:
+      begin
+        if FTxtSeedTag <> nil then FConfig.SeedReleaseTag := Trim(FTxtSeedTag.Text);
+        if FTxtBinDir <> nil then FConfig.BinInstallDir := ExpandHomePath(FTxtBinDir.Text);
+        if FChkFastDirectFirst <> nil then FConfig.FastDirectFirst := FChkFastDirectFirst.Checked;
+        if FChkVerifyFixpoint <> nil then FConfig.VerifyFixpoint := FChkVerifyFixpoint.Checked;
+        if FChkInstallSymlinks <> nil then view.InstallSymlinks := FChkInstallSymlinks.Checked;
+        if FChkPasbuildStage <> nil then FConfig.PasbuildBuildCompiler := FChkPasbuildStage.Checked;
+      end;
+
+    utBlaiseUI:
+      begin
+        if FChkFastDirectFirst <> nil then view.RunTests := FChkFastDirectFirst.Checked;
+        if FChkVerifyFixpoint <> nil then view.NoIncremental := FChkVerifyFixpoint.Checked;
+      end;
+
+    utHexagram:
+      begin
+        if FTxtBinDir <> nil then FConfig.BinInstallDir := ExpandHomePath(FTxtBinDir.Text);
+        if FChkFastDirectFirst <> nil then view.RunTests := FChkFastDirectFirst.Checked;
+        if FChkVerifyFixpoint <> nil then view.NoIncremental := FChkVerifyFixpoint.Checked;
+        if FChkInstallSymlinks <> nil then view.InstallSymlinks := FChkInstallSymlinks.Checked;
+      end;
+  end;
+
+  SetTargetRepoView(FConfig, FActiveTarget, view);
 end;
 
 procedure TBlaiseUpdaterWindow.UpdateActionButtonsState();
@@ -299,6 +507,9 @@ begin
   if FBtnUpdate <> nil then FBtnUpdate.Enabled := not FRunning;
   if FBtnBrowseWorkspace <> nil then FBtnBrowseWorkspace.Enabled := not FRunning;
   if FBtnAbort <> nil then FBtnAbort.Enabled := FRunning;
+  if FChkIncludeBlaise <> nil then FChkIncludeBlaise.Enabled := not FRunning;
+  if FChkIncludeBlaiseUI <> nil then FChkIncludeBlaiseUI.Enabled := not FRunning;
+  if FChkIncludeHexagram <> nil then FChkIncludeHexagram.Enabled := not FRunning;
 end;
 
 procedure TBlaiseUpdaterWindow.UpdateThemeButtonLabel();
@@ -314,21 +525,31 @@ end;
 
 procedure TBlaiseUpdaterWindow.RenderStatusLabels(const AStatus: TLocalBlaiseStatus; ARemoteChecked: Boolean);
 var
+  view: TComponentRepoConfig;
   localTxt, activeTxt, remoteTxt: string;
 begin
+  view := GetTargetRepoView(FConfig, AStatus.Target);
+
   if FLblLocalValue <> nil then
   begin
     if not AStatus.WorkspaceExists then
       localTxt := 'Not cloned yet (ready to initialize workspace)'
     else if not AStatus.IsGitRepo then
-      localTxt := 'Directory exists (no .git repository found)'
+    begin
+      if (AStatus.Target <> utBlaise) and (AStatus.ProjectVersion <> '') then
+        localTxt := 'Unpacked project (' + AStatus.ProjectVersion + ', no .git)'
+      else
+        localTxt := 'Directory exists (no .git repository found)';
+    end
     else
     begin
       localTxt := AStatus.CurrentBranch;
       if AStatus.LocalCommitShort <> '' then
         localTxt := localTxt + ' @ ' + AStatus.LocalCommitShort;
       if AStatus.LocalDescribeTag <> '' then
-        localTxt := localTxt + ' (' + AStatus.LocalDescribeTag + ')';
+        localTxt := localTxt + ' (' + AStatus.LocalDescribeTag + ')'
+      else if AStatus.ProjectVersion <> '' then
+        localTxt := localTxt + ' (' + AStatus.ProjectVersion + ')';
       if AStatus.PasbuildPath <> '' then
         localTxt := localTxt + '  |  PasBuild: ready'
       else
@@ -344,7 +565,13 @@ begin
       activeTxt := AStatus.ActiveBinaryPath;
       if AStatus.ActiveBinaryVersion <> '' then
         activeTxt := activeTxt + '  [' + AStatus.ActiveBinaryVersion + ']';
+      if (AStatus.Target = utHexagram) and (AStatus.DependencySummary <> '') then
+        activeTxt := activeTxt + '  |  ' + AStatus.DependencySummary;
     end
+    else if AStatus.Target = utBlaiseUI then
+      activeTxt := 'Not installed in ~/.pasbuild/repository'
+    else if AStatus.Target = utHexagram then
+      activeTxt := 'Not built yet  |  ' + AStatus.DependencySummary
     else
       activeTxt := 'None built yet (will download release seed)';
     FLblActiveValue.Text := activeTxt;
@@ -354,10 +581,12 @@ begin
   begin
     if not ARemoteChecked then
     begin
-      if AStatus.AvailableSeedTags <> '' then
+      if (AStatus.Target = utBlaise) and (AStatus.AvailableSeedTags <> '') then
         remoteTxt := 'Cached seeds: ' + AStatus.AvailableSeedTags + '  (click Check Updates to query GitHub)'
+      else if (AStatus.Target <> utBlaise) and (AStatus.DependencySummary <> '') then
+        remoteTxt := AStatus.DependencySummary + '  (click Check Updates to query GitHub)'
       else
-        remoteTxt := 'Click Check Updates to query GitHub releases and branch head';
+        remoteTxt := 'Click Check Updates to query GitHub and remote branch head';
     end
     else
     begin
@@ -367,7 +596,7 @@ begin
       if AStatus.RemoteHeadShort <> '' then
       begin
         if remoteTxt <> '' then remoteTxt := remoteTxt + '  |  ';
-        remoteTxt := remoteTxt + FConfig.Branch + ' @ ' + AStatus.RemoteHeadShort;
+        remoteTxt := remoteTxt + view.Branch + ' @ ' + AStatus.RemoteHeadShort;
       end;
       if AStatus.UpdateAvailable then
       begin
@@ -494,14 +723,22 @@ begin
         SetPhaseAndProgress(FCurrentPhase, events[i].Progress);
       ueBuiltCommit:
         begin
-          FConfig.LastBuiltSha := events[i].Text;
+          case events[i].Target of
+            utBlaiseUI: FConfig.BlaiseUI.LastBuiltSha := events[i].Text;
+            utHexagram: FConfig.Hexagram.LastBuiltSha := events[i].Text;
+          else
+            FConfig.LastBuiltSha := events[i].Text;
+          end;
           if not FConfig.DryRun then
             SaveUpdaterConfig(FConfig, FConfigIniPath);
         end;
       ueCheckDone:
         begin
-          FStatus := events[i].Status;
-          RenderStatusLabels(FStatus, FActiveWorker is TUpdaterCheckWorker);
+          if FActiveWorker is TUpdaterCheckWorker then
+            FRemoteChecked := True;
+          FAllStatus := events[i].AllStatus;
+          FStatus := FAllStatus.Items[Ord(FActiveTarget)];
+          RenderStatusLabels(FStatus, FRemoteChecked);
           if FCurrentPhase = upChecking then
             SetPhaseAndProgress(upIdle, 0.0);
           FRunning := False;
@@ -510,7 +747,9 @@ begin
         end;
       uePipelineDone:
         begin
-          FStatus := events[i].Status;
+          FRemoteChecked := True;
+          FAllStatus := events[i].AllStatus;
+          FStatus := FAllStatus.Items[Ord(FActiveTarget)];
           RenderStatusLabels(FStatus, True);
           if events[i].Success then
             doneProgress := 1.0
@@ -536,6 +775,30 @@ begin
   DrainWorkerEvents();
 end;
 
+procedure TBlaiseUpdaterWindow.SelectTarget(ATarget: TUpdaterTarget);
+begin
+  if not FRunning then
+    PullConfigFromInputs();
+  FActiveTarget := ATarget;
+  PopulateInputsFromConfig();
+  FStatus := FAllStatus.Items[Ord(FActiveTarget)];
+  RenderStatusLabels(FStatus, FRemoteChecked);
+  Invalidate();
+end;
+
+procedure TBlaiseUpdaterWindow.HandleTargetSelect(Sender: TObject; ASelectedIndex: Int32; const AText: string);
+begin
+  if FPopulating or FRunning then Exit;
+  if (ASelectedIndex >= 0) and (ASelectedIndex <= Ord(High(TUpdaterTarget))) then
+    SelectTarget(TUpdaterTarget(ASelectedIndex));
+end;
+
+procedure TBlaiseUpdaterWindow.HandleIncludeCheckChange(Sender: TObject; AChecked: Boolean);
+begin
+  if FPopulating or FRunning then Exit;
+  PullConfigFromInputs();
+end;
+
 procedure TBlaiseUpdaterWindow.StartStatusCheck(AFetchRemote: Boolean);
 var
   err: string;
@@ -545,13 +808,20 @@ begin
   if not ValidateUpdaterConfig(FConfig, err) then
   begin
     AppendLogLine('Validation error: ' + err);
+    if not AFetchRemote then
+    begin
+      FAllStatus := InspectAllTargetsStatus(FConfig);
+      FStatus := FAllStatus.Items[Ord(FActiveTarget)];
+      RenderStatusLabels(FStatus, FRemoteChecked);
+    end;
     Exit;
   end;
 
   if not AFetchRemote then
   begin
-    FStatus := InspectLocalStatus(FConfig);
-    RenderStatusLabels(FStatus, False);
+    FAllStatus := InspectAllTargetsStatus(FConfig);
+    FStatus := FAllStatus.Items[Ord(FActiveTarget)];
+    RenderStatusLabels(FStatus, FRemoteChecked);
     Exit;
   end;
 
@@ -566,7 +836,7 @@ end;
 
 procedure TBlaiseUpdaterWindow.StartPipeline(ALocalOnly: Boolean);
 var
-  err: string;
+  err, summary: string;
 begin
   if FRunning then Exit;
   PullConfigFromInputs();
@@ -575,18 +845,31 @@ begin
     SetPhaseAndProgress(upFailed, 0.0);
     AppendLogLine('ERROR: ' + err);
     if not FConfig.DryRun then
-      FtShowWarning('Invalid Configuration', 'Cannot start bootstrap pipeline.', err);
+      FtShowWarning('Invalid Configuration', 'Cannot start build pipeline.', err);
     Exit;
   end;
 
   if not FConfig.DryRun then
     SaveUpdaterConfig(FConfig, FConfigIniPath);
 
+  summary := '';
+  if FConfig.BlaiseEnabled then summary := summary + 'Blaise';
+  if FConfig.BlaiseUI.Enabled then
+  begin
+    if summary <> '' then summary := summary + ' -> ';
+    summary := summary + 'BlaiseUI';
+  end;
+  if FConfig.Hexagram.Enabled then
+  begin
+    if summary <> '' then summary := summary + ' -> ';
+    summary := summary + 'Hexagram';
+  end;
+
   ClearLog();
   if ALocalOnly then
-    AppendLogLine('=== Starting local Blaise rolling bootstrap ===')
+    AppendLogLine('=== Starting local build pipeline: ' + summary + ' ===')
   else
-    AppendLogLine('=== Starting GitHub update and rolling bootstrap ===');
+    AppendLogLine('=== Starting GitHub update pipeline: ' + summary + ' ===');
 
   StopAndFreeWorker();
   FRunning := True;
@@ -611,17 +894,20 @@ end;
 
 procedure TBlaiseUpdaterWindow.HandleBrowseWorkspaceClick(Sender: TObject);
 var
+  view: TComponentRepoConfig;
   startDir, picked: string;
 begin
   if FRunning then Exit;
   PullConfigFromInputs();
-  startDir := FConfig.WorkspaceDir;
+  view := GetTargetRepoView(FConfig, FActiveTarget);
+  startDir := view.WorkspaceDir;
   if not DirectoryExists(startDir) then
     startDir := GetEnvironmentVariable('HOME');
-  picked := FtDialogSelectFolder('Select Blaise Workspace Directory', startDir);
+  picked := FtDialogSelectFolder('Select ' + TargetName(FActiveTarget) + ' Workspace Directory', startDir);
   if picked <> '' then
   begin
-    FConfig.WorkspaceDir := picked;
+    view.WorkspaceDir := picked;
+    SetTargetRepoView(FConfig, FActiveTarget, view);
     if FTxtWorkspaceDir <> nil then
       FTxtWorkspaceDir.Text := picked;
     StartStatusCheck(False);

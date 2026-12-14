@@ -10,7 +10,7 @@ uses
 
 procedure PrintHelp();
 begin
-  WriteLn('blaise-updater — GUI Bootstrapper and GitHub Updater for the Blaise Compiler');
+  WriteLn('blaise-updater — GUI Bootstrapper and GitHub Updater for Blaise, BlaiseUI, and Hexagram');
   WriteLn('Usage: blaise-updater [options]');
   WriteLn('');
   WriteLn('Options:');

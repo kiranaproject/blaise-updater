@@ -1,5 +1,5 @@
 export const WINDOW_WIDTH = 900;
-export const WINDOW_HEIGHT = 700;
+export const WINDOW_HEIGHT = 760;
 export const HEADER_HEIGHT = 56;
 export const FOOTER_HEIGHT = 56;
 export const MARGIN_X = 24;

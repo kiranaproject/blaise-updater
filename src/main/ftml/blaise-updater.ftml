@@ -4,6 +4,7 @@
 //
 import "./components/UpdaterMetrics.mjs" as Metrics
 import "./components/HeaderBanner.ftml"
+import "./components/TargetBar.ftml"
 import "./components/StatusCard.ftml"
 import "./components/ConfigCard.ftml"
 import "./components/ProgressLogCard.ftml"
@@ -11,7 +12,7 @@ import "./components/UpdaterFooter.ftml"
 
 Window {
   id: mainWindow;
-  title: "Blaise Updater";
+  title: "Blaise Toolchain Updater";
   extendedClientArea: true;
   width: Metrics.WINDOW_WIDTH;
   height: Metrics.WINDOW_HEIGHT;
@@ -29,10 +30,16 @@ Window {
     drawFrame: false;
     padding: 0;
 
+    TargetBar {
+      id: targetBar;
+      anchors.top: parent.top;
+      anchors.topMargin: 12;
+    }
+
     StatusCard {
       id: statusCard;
-      anchors.top: parent.top;
-      anchors.topMargin: 14;
+      anchors.top: targetBar.bottom;
+      anchors.topMargin: 10;
     }
 
     ConfigCard {
@@ -46,7 +53,7 @@ Window {
       anchors.top: configCard.bottom;
       anchors.topMargin: Metrics.CARD_GAP;
       anchors.bottom: parent.bottom;
-      anchors.bottomMargin: 14;
+      anchors.bottomMargin: 12;
     }
   }
 

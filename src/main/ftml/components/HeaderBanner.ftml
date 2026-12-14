@@ -14,9 +14,9 @@ Container {
     anchors.topMargin: 10;
     anchors.left: parent.left;
     anchors.leftMargin: Metrics.MARGIN_X;
-    width: 320;
+    width: 360;
     height: 22;
-    text: "Blaise Updater";
+    text: "Blaise Toolchain Updater";
     font: "Sans:bold 15";
     selectable: false;
   }
@@ -27,9 +27,9 @@ Container {
     anchors.topMargin: 2;
     anchors.left: parent.left;
     anchors.leftMargin: Metrics.MARGIN_X;
-    width: 480;
+    width: 580;
     height: 16;
-    text: "Bootstrap and track upstream graemeg/blaise";
+    text: "Bootstrap and track Blaise Compiler, BlaiseUI, and Hexagram";
     font: "Sans 9";
     styleClass: "dim";
     selectable: false;

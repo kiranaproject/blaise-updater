@@ -36,7 +36,7 @@ Container {
     anchors.verticalCenter: parent.verticalCenter;
     width: 138;
     height: Metrics.BTN_HEIGHT;
-    text: "Bootstrap Local";
+    text: "Build Local";
   }
 
   Button {
@@ -46,6 +46,6 @@ Container {
     anchors.verticalCenter: parent.verticalCenter;
     width: 164;
     height: Metrics.BTN_HEIGHT;
-    text: "Update & Bootstrap";
+    text: "Update & Build";
   }
 }

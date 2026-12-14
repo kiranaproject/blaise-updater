@@ -22,12 +22,14 @@ type
   );
 
   TUpdaterEvent = record
-    Kind     : TUpdaterEventKind;
-    Text     : string;
-    Phase    : TUpdaterPhase;
-    Progress : Float64;
-    Success  : Boolean;
-    Status   : TLocalBlaiseStatus;
+    Kind      : TUpdaterEventKind;
+    Target    : TUpdaterTarget;
+    Text      : string;
+    Phase     : TUpdaterPhase;
+    Progress  : Float64;
+    Success   : Boolean;
+    Status    : TLocalBlaiseStatus;
+    AllStatus : TAllTargetStatus;
   end;
 
   TUpdaterEventArray = array of TUpdaterEvent;
@@ -44,7 +46,7 @@ type
     procedure EmitLog(const ALine: string);
     procedure EmitPhase(APhase: TUpdaterPhase; AProgress: Float64 = -1.0);
     procedure EmitProgress(AProgress: Float64);
-    procedure EmitBuiltCommit(const ASha: string);
+    procedure EmitBuiltCommit(const ASha: string; ATarget: TUpdaterTarget = utBlaise);
     function  IsAbortRequested(): Boolean;
     function  RunStreamingCommand(const AExecutable: string; const AParams: array of string;
       const ACwd: string; const AExtraEnv: string = ''): Int32;
@@ -62,6 +64,7 @@ type
   private
     FConfig     : TUpdaterConfig;
     FFetchRemote: Boolean;
+    function CheckSingleTarget(ATarget: TUpdaterTarget): TLocalBlaiseStatus;
   protected
     procedure Execute(); override;
   public
@@ -75,10 +78,14 @@ type
     FRollingPreBin  : string;
     FRollingVersion : string;
     FTargetSha      : string;
+    FBlaiseUISha    : string;
+    FHexagramSha    : string;
 
     function  CompileCompilerBinary(const ACompilerBin, ATreeRoot, AOutputBin: string;
       out AErrSummary: string): Boolean;
     function  RunSmokeProbe(const ACompilerBin, ATreeRoot: string): Boolean;
+    function  EnsureTargetRepoSynced(ATarget: TUpdaterTarget; AAllowUnpackedLocal: Boolean;
+      out AOutSha: string): Boolean;
     function  EnsureRepoSynced(): Boolean;
     function  EnsureSeedRelease(out ASeedTag: string): Boolean;
     function  TryDirectOneStepBuild(const ASeedTag: string): Boolean;
@@ -86,6 +93,11 @@ type
     function  BuildCompilerStage(): Boolean;
     function  RunPascalFixpointCheck(): Boolean;
     function  InstallBinariesAndCfg(const ASeedTag: string): Boolean;
+    function  ResolveActiveCompiler(): string;
+    function  RunPasbuildGoalForTarget(ATarget: TUpdaterTarget; const AGoal, ACompilerBin: string;
+      ANoIncremental: Boolean): Boolean;
+    function  RunBlaiseUIPipeline(): Boolean;
+    function  RunHexagramPipeline(): Boolean;
     procedure RunDryRunPipeline();
   protected
     procedure Execute(); override;
@@ -93,7 +105,11 @@ type
     constructor Create(const AConfig: TUpdaterConfig; ALocalOnly: Boolean = False);
   end;
 
+function InspectTargetStatus(const AConfig: TUpdaterConfig; ATarget: TUpdaterTarget): TLocalBlaiseStatus;
+function InspectAllTargetsStatus(const AConfig: TUpdaterConfig): TAllTargetStatus;
 function InspectLocalStatus(const AConfig: TUpdaterConfig): TLocalBlaiseStatus;
+function FindActiveBlaiseBinary(const AConfig: TUpdaterConfig): string;
+function FindInstalledPasbuildPackageDir(const APkgName, AVersionHint: string): string;
 function DeriveGitHubApiLatestReleaseUrl(const ARepoUrl: string): string;
 function FindPasbuildExecutable(): string;
 function ReadCompilerVersionFromSource(const AWorkspaceDir: string): string;
@@ -107,11 +123,13 @@ function libc_getpid(): Int32; external name 'getpid';
 procedure ClearUpdaterEvent(out AEv: TUpdaterEvent);
 begin
   AEv.Kind := ueLog;
+  AEv.Target := utBlaise;
   AEv.Text := '';
   AEv.Phase := upIdle;
   AEv.Progress := 0.0;
   AEv.Success := False;
   ClearLocalBlaiseStatus(AEv.Status);
+  ClearAllTargetStatus(AEv.AllStatus);
 end;
 
 procedure ConfigureSubprocess(AProc: TSubprocess; const AParams: array of string;
@@ -218,25 +236,31 @@ begin
   Result := (APath <> '') and (GetFileKind(APath, True) = fkFile) and IsExecutable(APath);
 end;
 
-function FindPasbuildExecutable(): string;
+function FindExecutableInPath(const AExeName: string): string;
 var
-  pathEnv, candidate, homeDir: string;
+  pathEnv, candidate: string;
   parts: TList<string>;
   i: Int32;
 begin
   Result := '';
   pathEnv := GetEnvironmentVariable('PATH');
-  if pathEnv <> '' then
+  if pathEnv = '' then Exit;
+  parts := SplitChar(pathEnv, Ord(':'));
+  for i := 0 to parts.Count - 1 do
   begin
-    parts := SplitChar(pathEnv, Ord(':'));
-    for i := 0 to parts.Count - 1 do
-    begin
-      if Trim(parts[i]) = '' then Continue;
-      candidate := IncludeTrailingPathDelimiter(parts[i]) + 'pasbuild';
-      if IsExecutableFile(candidate) then
-        Exit(candidate);
-    end;
+    if Trim(parts[i]) = '' then Continue;
+    candidate := IncludeTrailingPathDelimiter(parts[i]) + AExeName;
+    if IsExecutableFile(candidate) then
+      Exit(candidate);
   end;
+end;
+
+function FindPasbuildExecutable(): string;
+var
+  candidate, homeDir: string;
+begin
+  Result := FindExecutableInPath('pasbuild');
+  if Result <> '' then Exit;
 
   homeDir := IncludeTrailingPathDelimiter(GetEnvironmentVariable('HOME'));
   candidate := homeDir + 'blaise/pasbuild/pasbuild';
@@ -244,6 +268,49 @@ begin
 
   candidate := homeDir + '.local/bin/pasbuild';
   if IsExecutableFile(candidate) then Exit(candidate);
+end;
+
+function FindInstalledPasbuildPackageDir(const APkgName, AVersionHint: string): string;
+var
+  repoBase, pkgDir, verDir, chosenVer: string;
+  entries: TList<TDirEntry>;
+  i: Int32;
+begin
+  Result := '';
+  repoBase := IncludeTrailingPathDelimiter(GetEnvironmentVariable('HOME')) + '.pasbuild/repository/';
+  pkgDir := repoBase + APkgName;
+  if not DirectoryExists(pkgDir) then Exit;
+
+  if (AVersionHint <> '') and DirectoryExists(pkgDir + '/' + AVersionHint) then
+    verDir := pkgDir + '/' + AVersionHint
+  else
+  begin
+    chosenVer := '';
+    try
+      entries := ListDirectory(pkgDir);
+      for i := 0 to entries.Count - 1 do
+      begin
+        if (entries[i].Kind = fkDirectory) and (entries[i].Name <> '') and (entries[i].Name[0] <> Ord('.')) then
+          chosenVer := entries[i].Name;
+      end;
+    except
+      chosenVer := '';
+    end;
+    if chosenVer = '' then Exit;
+    verDir := pkgDir + '/' + chosenVer;
+  end;
+
+  // Return first compiler-target subfolder inside version dir if present, else version dir itself
+  try
+    entries := ListDirectory(verDir);
+    for i := 0 to entries.Count - 1 do
+    begin
+      if (entries[i].Kind = fkDirectory) and (entries[i].Name <> '') and (entries[i].Name[0] <> Ord('.')) then
+        Exit(verDir + '/' + entries[i].Name);
+    end;
+  except
+  end;
+  Result := verDir;
 end;
 
 function DeriveGitHubApiLatestReleaseUrl(const ARepoUrl: string): string;
@@ -302,45 +369,47 @@ begin
   end;
 end;
 
-function InspectLocalStatus(const AConfig: TUpdaterConfig): TLocalBlaiseStatus;
+procedure InspectGitWorkspace(const AWs: string; var AStatus: TLocalBlaiseStatus);
 var
-  ws, relDir, binPath, outStr, tag: string;
+  outStr: string;
+  barPos: Int32;
+begin
+  AStatus.WorkspaceExists := (AWs <> '') and DirectoryExists(AWs);
+  AStatus.IsGitRepo := AStatus.WorkspaceExists and DirectoryExists(AWs + '/.git');
+  AStatus.PasbuildPath := FindPasbuildExecutable();
+
+  if not AStatus.IsGitRepo then Exit;
+
+  if RunCaptureCommand('git', ['-C', AWs, 'rev-parse', '--abbrev-ref', 'HEAD'], '', outStr) = 0 then
+    AStatus.CurrentBranch := Trim(outStr);
+  if RunCaptureCommand('git', ['-C', AWs, 'rev-parse', 'HEAD'], '', outStr) = 0 then
+    AStatus.LocalCommitFull := Trim(outStr);
+  if RunCaptureCommand('git', ['-C', AWs, 'log', '-1', '--format=%h|%s'], '', outStr) = 0 then
+  begin
+    outStr := Trim(outStr);
+    barPos := Pos('|', outStr);
+    if barPos >= 0 then
+    begin
+      AStatus.LocalCommitShort := Copy(outStr, 0, barPos);
+      AStatus.LocalCommitSubject := Copy(outStr, barPos + 1, Length(outStr) - barPos - 1);
+    end
+    else
+      AStatus.LocalCommitShort := outStr;
+  end;
+  if RunCaptureCommand('git', ['-C', AWs, 'describe', '--tags', '--exact-match', 'HEAD'], '', outStr) = 0 then
+    AStatus.LocalDescribeTag := Trim(outStr);
+end;
+
+procedure InspectBlaiseBinaryArtifacts(const AWs: string; var AStatus: TLocalBlaiseStatus);
+var
+  relDir, binPath, outStr, tag: string;
   entries: TList<TDirEntry>;
   tagsList: TList<string>;
-  i, barPos: Int32;
+  i: Int32;
   isDir: Boolean;
 begin
-  ClearLocalBlaiseStatus(Result);
-  Result.BehindCount := -1;
-  ws := ExcludeTrailingPathDelimiter(ExpandHomePath(AConfig.WorkspaceDir));
-  Result.WorkspaceExists := (ws <> '') and DirectoryExists(ws);
-  Result.IsGitRepo := Result.WorkspaceExists and DirectoryExists(ws + '/.git');
-  Result.PasbuildPath := FindPasbuildExecutable();
-
-  if Result.IsGitRepo then
-  begin
-    if RunCaptureCommand('git', ['-C', ws, 'rev-parse', '--abbrev-ref', 'HEAD'], '', outStr) = 0 then
-      Result.CurrentBranch := Trim(outStr);
-    if RunCaptureCommand('git', ['-C', ws, 'rev-parse', 'HEAD'], '', outStr) = 0 then
-      Result.LocalCommitFull := Trim(outStr);
-    if RunCaptureCommand('git', ['-C', ws, 'log', '-1', '--format=%h|%s'], '', outStr) = 0 then
-    begin
-      outStr := Trim(outStr);
-      barPos := Pos('|', outStr);
-      if barPos >= 0 then
-      begin
-        Result.LocalCommitShort := Copy(outStr, 0, barPos);
-        Result.LocalCommitSubject := Copy(outStr, barPos + 1, Length(outStr) - barPos - 1);
-      end
-      else
-        Result.LocalCommitShort := outStr;
-    end;
-    if RunCaptureCommand('git', ['-C', ws, 'describe', '--tags', '--exact-match', 'HEAD'], '', outStr) = 0 then
-      Result.LocalDescribeTag := Trim(outStr);
-  end;
-
   tagsList := TList<string>.Create();
-  relDir := ws + '/releases';
+  relDir := AWs + '/releases';
   if DirectoryExists(relDir) then
   begin
     try
@@ -359,7 +428,6 @@ begin
         end;
       end;
     except
-      // Ignore unreadable releases directory
     end;
   end;
 
@@ -368,36 +436,137 @@ begin
     tag := tagsList[i];
     if Pos('-pre', tag) >= 0 then
     begin
-      if (Result.LatestPreTag = '') or (CompareSemVerTags(tag, Result.LatestPreTag) > 0) then
-        Result.LatestPreTag := tag;
+      if (AStatus.LatestPreTag = '') or (CompareSemVerTags(tag, AStatus.LatestPreTag) > 0) then
+        AStatus.LatestPreTag := tag;
     end
     else
     begin
-      if (Result.LatestLocalReleaseTag = '') or (CompareSemVerTags(tag, Result.LatestLocalReleaseTag) > 0) then
-        Result.LatestLocalReleaseTag := tag;
+      if (AStatus.LatestLocalReleaseTag = '') or (CompareSemVerTags(tag, AStatus.LatestLocalReleaseTag) > 0) then
+        AStatus.LatestLocalReleaseTag := tag;
     end;
-    if Result.AvailableSeedTags <> '' then
-      Result.AvailableSeedTags := Result.AvailableSeedTags + ',';
-    Result.AvailableSeedTags := Result.AvailableSeedTags + tag;
+    if AStatus.AvailableSeedTags <> '' then
+      AStatus.AvailableSeedTags := AStatus.AvailableSeedTags + ',';
+    AStatus.AvailableSeedTags := AStatus.AvailableSeedTags + tag;
   end;
 
-  if IsExecutableFile(ws + '/compiler/target/blaise') then
-    Result.CompilerTargetBinary := ws + '/compiler/target/blaise';
+  if IsExecutableFile(AWs + '/compiler/target/blaise') then
+    AStatus.CompilerTargetBinary := AWs + '/compiler/target/blaise';
 
-  if (Result.LatestPreTag <> '') and IsExecutableFile(ws + '/releases/' + Result.LatestPreTag + '/blaise') then
-    Result.ActiveBinaryPath := ws + '/releases/' + Result.LatestPreTag + '/blaise'
-  else if Result.CompilerTargetBinary <> '' then
-    Result.ActiveBinaryPath := Result.CompilerTargetBinary
-  else if (Result.LatestLocalReleaseTag <> '') and IsExecutableFile(ws + '/releases/' + Result.LatestLocalReleaseTag + '/blaise') then
-    Result.ActiveBinaryPath := ws + '/releases/' + Result.LatestLocalReleaseTag + '/blaise';
+  if (AStatus.LatestPreTag <> '') and IsExecutableFile(AWs + '/releases/' + AStatus.LatestPreTag + '/blaise') then
+    AStatus.ActiveBinaryPath := AWs + '/releases/' + AStatus.LatestPreTag + '/blaise'
+  else if AStatus.CompilerTargetBinary <> '' then
+    AStatus.ActiveBinaryPath := AStatus.CompilerTargetBinary
+  else if (AStatus.LatestLocalReleaseTag <> '') and IsExecutableFile(AWs + '/releases/' + AStatus.LatestLocalReleaseTag + '/blaise') then
+    AStatus.ActiveBinaryPath := AWs + '/releases/' + AStatus.LatestLocalReleaseTag + '/blaise';
 
-  if Result.ActiveBinaryPath <> '' then
+  if AStatus.ActiveBinaryPath <> '' then
   begin
-    if RunCaptureCommand(Result.ActiveBinaryPath, ['--version'], '', outStr) = 0 then
-      Result.ActiveBinaryVersion := Trim(outStr);
+    if RunCaptureCommand(AStatus.ActiveBinaryPath, ['--version'], '', outStr) = 0 then
+      AStatus.ActiveBinaryVersion := Trim(outStr);
   end;
-  if Result.ActiveBinaryVersion = '' then
-    Result.ActiveBinaryVersion := ReadCompilerVersionFromSource(ws);
+  if AStatus.ActiveBinaryVersion = '' then
+    AStatus.ActiveBinaryVersion := ReadCompilerVersionFromSource(AWs);
+  AStatus.ProjectVersion := AStatus.ActiveBinaryVersion;
+end;
+
+function FindActiveBlaiseBinary(const AConfig: TUpdaterConfig): string;
+var
+  binDir, candidate: string;
+  st: TLocalBlaiseStatus;
+begin
+  binDir := ExcludeTrailingPathDelimiter(ExpandHomePath(AConfig.BinInstallDir));
+  if binDir <> '' then
+  begin
+    candidate := binDir + '/blaise';
+    if IsExecutableFile(candidate) then
+      Exit(candidate);
+  end;
+
+  ClearLocalBlaiseStatus(st);
+  InspectBlaiseBinaryArtifacts(ExcludeTrailingPathDelimiter(ExpandHomePath(AConfig.WorkspaceDir)), st);
+  if IsExecutableFile(st.ActiveBinaryPath) then
+    Exit(st.ActiveBinaryPath);
+
+  Result := FindExecutableInPath('blaise');
+end;
+
+function InspectTargetStatus(const AConfig: TUpdaterConfig; ATarget: TUpdaterTarget): TLocalBlaiseStatus;
+var
+  view: TComponentRepoConfig;
+  ws, pkgDir, appBin, cliBin, binDir, compilerBin: string;
+begin
+  ClearLocalBlaiseStatus(Result);
+  Result.Target := ATarget;
+  Result.BehindCount := -1;
+
+  view := GetTargetRepoView(AConfig, ATarget);
+  ws := ExcludeTrailingPathDelimiter(ExpandHomePath(view.WorkspaceDir));
+  InspectGitWorkspace(ws, Result);
+
+  case ATarget of
+    utBlaise:
+      InspectBlaiseBinaryArtifacts(ws, Result);
+
+    utBlaiseUI:
+      begin
+        Result.ProjectVersion := ReadProjectXmlVersion(ws);
+        pkgDir := FindInstalledPasbuildPackageDir('bui-toolkit', Result.ProjectVersion);
+        if pkgDir = '' then
+          pkgDir := FindInstalledPasbuildPackageDir('bui-core', Result.ProjectVersion);
+        if pkgDir <> '' then
+        begin
+          Result.ActiveBinaryPath := pkgDir;
+          Result.ActiveBinaryVersion := ExtractFileName(pkgDir);
+          Result.DependencySummary := 'Installed in ~/.pasbuild/repository';
+        end
+        else
+          Result.DependencySummary := 'Not installed in ~/.pasbuild/repository';
+      end;
+
+    utHexagram:
+      begin
+        Result.ProjectVersion := ReadProjectXmlVersion(ws);
+        appBin := ws + '/app/target/hexagram';
+        cliBin := ws + '/cli/target/hexagram-cli';
+        if IsExecutableFile(appBin) then
+        begin
+          Result.ActiveBinaryPath := appBin;
+          if Result.ProjectVersion <> '' then
+            Result.ActiveBinaryVersion := Result.ProjectVersion
+          else
+            Result.ActiveBinaryVersion := 'built';
+          if IsExecutableFile(cliBin) then
+            Result.ActiveBinaryVersion := Result.ActiveBinaryVersion + ' + cli';
+        end;
+
+        binDir := ExcludeTrailingPathDelimiter(ExpandHomePath(AConfig.BinInstallDir));
+        compilerBin := FindActiveBlaiseBinary(AConfig);
+        pkgDir := FindInstalledPasbuildPackageDir('bui-widgets', '');
+        if (compilerBin <> '') and (pkgDir <> '') then
+          Result.DependencySummary := 'Deps ready (blaise + BlaiseUI)'
+        else if compilerBin = '' then
+          Result.DependencySummary := 'Missing Blaise compiler'
+        else
+          Result.DependencySummary := 'Missing BlaiseUI (install BlaiseUI first)';
+
+        if (binDir <> '') and IsExecutableFile(binDir + '/hexagram') then
+          Result.DependencySummary := Result.DependencySummary + ' | linked in BinDir';
+      end;
+  end;
+end;
+
+function InspectAllTargetsStatus(const AConfig: TUpdaterConfig): TAllTargetStatus;
+var
+  t: TUpdaterTarget;
+begin
+  ClearAllTargetStatus(Result);
+  for t := Low(TUpdaterTarget) to High(TUpdaterTarget) do
+    Result.Items[Ord(t)] := InspectTargetStatus(AConfig, t);
+end;
+
+function InspectLocalStatus(const AConfig: TUpdaterConfig): TLocalBlaiseStatus;
+begin
+  Result := InspectTargetStatus(AConfig, utBlaise);
 end;
 
 procedure CopyBinaryWithMode(const ASrc, ADst: string; AOverwrite: Boolean);
@@ -484,12 +653,13 @@ begin
   PushEvent(ev);
 end;
 
-procedure TUpdaterThreadBase.EmitBuiltCommit(const ASha: string);
+procedure TUpdaterThreadBase.EmitBuiltCommit(const ASha: string; ATarget: TUpdaterTarget);
 var
   ev: TUpdaterEvent;
 begin
   ClearUpdaterEvent(ev);
   ev.Kind := ueBuiltCommit;
+  ev.Target := ATarget;
   ev.Text := ASha;
   PushEvent(ev);
 end;
@@ -665,86 +835,108 @@ begin
   FFetchRemote := AFetchRemote;
 end;
 
-procedure TUpdaterCheckWorker.Execute();
+function TUpdaterCheckWorker.CheckSingleTarget(ATarget: TUpdaterTarget): TLocalBlaiseStatus;
 var
-  st: TLocalBlaiseStatus;
-  jsonOut, lsOut, apiUrl, cntOut: string;
+  view: TComponentRepoConfig;
+  ws, jsonOut, lsOut, apiUrl, cntOut, tagPrefix: string;
   relInfo: TRemoteReleaseInfo;
-  ev: TUpdaterEvent;
   rc: Int32;
 begin
-  EmitPhase(upChecking, 0.1);
+  view := GetTargetRepoView(FConfig, ATarget);
+  ws := ExcludeTrailingPathDelimiter(ExpandHomePath(view.WorkspaceDir));
+  tagPrefix := '[' + TargetShortName(ATarget) + ']';
+
   if FConfig.DryRun then
   begin
-    st := InspectLocalStatus(FConfig);
-    st.RemoteLatestTag := 'v0.16.2';
-    st.RemoteHeadShort := 'a25a5fce';
-    st.UpdateAvailable := False;
-    ClearUpdaterEvent(ev);
-    ev.Kind := ueCheckDone;
-    ev.Success := True;
-    ev.Status := st;
-    PushEvent(ev);
+    Result := InspectTargetStatus(FConfig, ATarget);
+    if ATarget = utBlaise then
+      Result.RemoteLatestTag := 'v0.16.2'
+    else
+      Result.RemoteLatestTag := '';
+    Result.RemoteHeadShort := 'a25a5fce';
+    Result.UpdateAvailable := False;
     Exit;
   end;
 
-  st := InspectLocalStatus(FConfig);
-  if FFetchRemote and (not IsAbortRequested()) then
+  Result := InspectTargetStatus(FConfig, ATarget);
+  if FFetchRemote and (not IsAbortRequested()) and (Trim(view.RepoUrl) <> '') then
   begin
-    EmitLog('[check] Querying GitHub releases API...');
-    apiUrl := DeriveGitHubApiLatestReleaseUrl(FConfig.RepoUrl);
-    rc := RunCaptureCommand('curl', ['-fsSL', '-m', '10',
-      '-H', 'Accept: application/vnd.github+json',
-      '-H', 'User-Agent: kirana-blaise-updater',
-      apiUrl], '', jsonOut);
-    if rc = 0 then
+    if ATarget = utBlaise then
     begin
-      relInfo := ParseGitHubReleaseJson(jsonOut, DetectHostPlatformSuffix());
-      if relInfo.Valid then
+      EmitLog('[check] ' + tagPrefix + ' Querying GitHub releases API...');
+      apiUrl := DeriveGitHubApiLatestReleaseUrl(view.RepoUrl);
+      rc := RunCaptureCommand('curl', ['-fsSL', '-m', '10',
+        '-H', 'Accept: application/vnd.github+json',
+        '-H', 'User-Agent: kirana-blaise-updater',
+        apiUrl], '', jsonOut);
+      if rc = 0 then
       begin
-        st.RemoteLatestTag := relInfo.TagName;
-        st.RemoteTarballUrl := relInfo.TarballUrl;
-        EmitLog('[check] Latest GitHub release: ' + relInfo.TagName);
-      end
-      else
-        EmitLog('[check] GitHub release parse note: ' + relInfo.ErrorMessage);
-    end
-    else
-      EmitLog('[check] Could not query GitHub Releases API (offline or rate-limited).');
-
-    EmitLog('[check] Querying remote git branch head...');
-    rc := RunCaptureCommand('git', ['ls-remote', FConfig.RepoUrl, 'refs/heads/' + FConfig.Branch], '', lsOut);
-    if rc = 0 then
-    begin
-      st.RemoteHeadFull := ParseGitLsRemoteSha(lsOut, FConfig.Branch);
-      if Length(st.RemoteHeadFull) >= 8 then
-        st.RemoteHeadShort := Copy(st.RemoteHeadFull, 0, 8)
-      else
-        st.RemoteHeadShort := st.RemoteHeadFull;
-
-      if st.RemoteHeadFull <> '' then
-      begin
-        EmitLog('[check] Remote ' + FConfig.Branch + ' HEAD: ' + st.RemoteHeadShort);
-        if st.IsGitRepo and (st.LocalCommitShort <> '') then
+        relInfo := ParseGitHubReleaseJson(jsonOut, DetectHostPlatformSuffix());
+        if relInfo.Valid then
         begin
-          st.UpdateAvailable := not SameText(st.LocalCommitShort, Copy(st.RemoteHeadFull, 0, Length(st.LocalCommitShort)));
-          if st.UpdateAvailable and
-             (RunCaptureCommand('git', ['-C', ExcludeTrailingPathDelimiter(ExpandHomePath(FConfig.WorkspaceDir)),
-               'rev-list', '--count', 'HEAD..' + st.RemoteHeadFull], '', cntOut) = 0) then
-            TryStrToInt(Trim(cntOut), st.BehindCount);
+          Result.RemoteLatestTag := relInfo.TagName;
+          Result.RemoteTarballUrl := relInfo.TarballUrl;
+          EmitLog('[check] ' + tagPrefix + ' Latest GitHub release: ' + relInfo.TagName);
         end
         else
-          st.UpdateAvailable := True;
+          EmitLog('[check] ' + tagPrefix + ' GitHub release parse note: ' + relInfo.ErrorMessage);
+      end
+      else
+        EmitLog('[check] ' + tagPrefix + ' Could not query GitHub Releases API (offline or rate-limited).');
+    end;
+
+    EmitLog('[check] ' + tagPrefix + ' Querying remote git branch head (' + view.Branch + ')...');
+    rc := RunCaptureCommand('git', ['ls-remote', view.RepoUrl, 'refs/heads/' + view.Branch], '', lsOut);
+    if rc = 0 then
+    begin
+      Result.RemoteHeadFull := ParseGitLsRemoteSha(lsOut, view.Branch);
+      if Length(Result.RemoteHeadFull) >= 8 then
+        Result.RemoteHeadShort := Copy(Result.RemoteHeadFull, 0, 8)
+      else
+        Result.RemoteHeadShort := Result.RemoteHeadFull;
+
+      if Result.RemoteHeadFull <> '' then
+      begin
+        EmitLog('[check] ' + tagPrefix + ' Remote ' + view.Branch + ' HEAD: ' + Result.RemoteHeadShort);
+        if Result.IsGitRepo and (Result.LocalCommitShort <> '') then
+        begin
+          Result.UpdateAvailable := not SameText(Result.LocalCommitShort,
+            Copy(Result.RemoteHeadFull, 0, Length(Result.LocalCommitShort)));
+          if Result.UpdateAvailable and
+             (RunCaptureCommand('git', ['-C', ws, 'rev-list', '--count', 'HEAD..' + Result.RemoteHeadFull],
+               '', cntOut) = 0) then
+            TryStrToInt(Trim(cntOut), Result.BehindCount);
+        end
+        else
+          Result.UpdateAvailable := True;
       end;
     end
     else
-      EmitLog('[check] git ls-remote failed (check network connectivity).');
+      EmitLog('[check] ' + tagPrefix + ' git ls-remote failed (check network connectivity).');
+  end;
+end;
+
+procedure TUpdaterCheckWorker.Execute();
+var
+  allSt: TAllTargetStatus;
+  t: TUpdaterTarget;
+  ev: TUpdaterEvent;
+begin
+  EmitPhase(upChecking, 0.1);
+  ClearAllTargetStatus(allSt);
+
+  for t := Low(TUpdaterTarget) to High(TUpdaterTarget) do
+  begin
+    if IsAbortRequested() then Break;
+    allSt.Items[Ord(t)] := CheckSingleTarget(t);
+    EmitProgress(0.1 + 0.3 * Float64(Ord(t) + 1));
   end;
 
   ClearUpdaterEvent(ev);
   ev.Kind := ueCheckDone;
   ev.Success := True;
-  ev.Status := st;
+  ev.Status := allSt.Items[Ord(utBlaise)];
+  ev.AllStatus := allSt;
   PushEvent(ev);
 end;
 
@@ -758,6 +950,8 @@ begin
   FRollingPreBin := '';
   FRollingVersion := '';
   FTargetSha := '';
+  FBlaiseUISha := '';
+  FHexagramSha := '';
 end;
 
 function DirectoryHasFiles(const ADir: string): Boolean;
@@ -878,36 +1072,46 @@ begin
   end;
 end;
 
-function TUpdaterPipelineWorker.EnsureRepoSynced(): Boolean;
+function TUpdaterPipelineWorker.EnsureTargetRepoSynced(ATarget: TUpdaterTarget;
+  AAllowUnpackedLocal: Boolean; out AOutSha: string): Boolean;
 var
-  ws, branch, targetRef, dirtyOut, shaOut: string;
+  view: TComponentRepoConfig;
+  ws, branch, targetRef, dirtyOut, shaOut, prefix: string;
   rc: Int32;
 begin
-  ws := ExcludeTrailingPathDelimiter(ExpandHomePath(FConfig.WorkspaceDir));
-  branch := Trim(FConfig.Branch);
-  targetRef := Trim(FConfig.TargetRef);
+  AOutSha := '';
+  view := GetTargetRepoView(FConfig, ATarget);
+  ws := ExcludeTrailingPathDelimiter(ExpandHomePath(view.WorkspaceDir));
+  branch := Trim(view.Branch);
+  targetRef := Trim(view.TargetRef);
+  prefix := '[' + TargetShortName(ATarget) + ']';
 
-  EmitPhase(upSyncRepo, 0.05);
+  EmitPhase(upSyncRepo, -1.0);
 
   if not DirectoryExists(ws + '/.git') then
   begin
     if FLocalOnly then
     begin
-      EmitLog('ERROR: Workspace is not a Git repository for local-only bootstrap: ' + ws);
+      if AAllowUnpackedLocal and FileExists(ws + '/project.xml') then
+      begin
+        EmitLog('[sync] ' + prefix + ' Local-only mode: using unpacked project directory ' + ws);
+        Exit(not IsAbortRequested());
+      end;
+      EmitLog('ERROR: ' + prefix + ' Workspace is not a Git repository for local-only build: ' + ws);
       Exit(False);
     end;
     if DirectoryExists(ws) and DirectoryHasFiles(ws) then
     begin
-      EmitLog('ERROR: Workspace exists and is non-empty without .git: ' + ws);
+      EmitLog('ERROR: ' + prefix + ' Workspace exists and is non-empty without .git: ' + ws);
       EmitLog('Choose an empty directory or remove non-git contents first.');
       Exit(False);
     end;
     ForceDirectories(ws);
-    EmitLog('$ git clone --branch ' + branch + ' ' + FConfig.RepoUrl + ' ' + ws);
-    rc := RunStreamingCommand('git', ['clone', '--progress', '--branch', branch, FConfig.RepoUrl, ws], '');
+    EmitLog('$ git clone --branch ' + branch + ' ' + view.RepoUrl + ' ' + ws);
+    rc := RunStreamingCommand('git', ['clone', '--progress', '--branch', branch, view.RepoUrl, ws], '');
     if rc <> 0 then
     begin
-      EmitLog('ERROR: git clone exited with code ' + IntToStr(rc));
+      EmitLog('ERROR: ' + prefix + ' git clone exited with code ' + IntToStr(rc));
       Exit(False);
     end;
   end
@@ -916,14 +1120,14 @@ begin
     if RunCaptureCommand('git', ['-C', ws, 'status', '--porcelain'], '', dirtyOut) = 0 then
     begin
       if Trim(dirtyOut) <> '' then
-        EmitLog('NOTE: Local changes present in workspace; rolling bootstrap isolates clean detached worktree.');
+        EmitLog('NOTE: ' + prefix + ' Local changes present in workspace.');
     end;
 
     EmitLog('$ git -C ' + ws + ' fetch --tags --prune origin');
     rc := RunStreamingCommand('git', ['-C', ws, 'fetch', '--tags', '--prune', 'origin'], ws);
     if rc <> 0 then
     begin
-      EmitLog('ERROR: git fetch exited with code ' + IntToStr(rc));
+      EmitLog('ERROR: ' + prefix + ' git fetch exited with code ' + IntToStr(rc));
       Exit(False);
     end;
 
@@ -939,18 +1143,25 @@ begin
     end;
     if rc <> 0 then
     begin
-      EmitLog('ERROR: git checkout exited with code ' + IntToStr(rc));
+      EmitLog('ERROR: ' + prefix + ' git checkout exited with code ' + IntToStr(rc));
       Exit(False);
     end;
   end
   else
-    EmitLog('[sync] Local-only mode: keeping checkout in ' + ws);
+    EmitLog('[sync] ' + prefix + ' Local-only mode: keeping checkout in ' + ws);
 
   if RunCaptureCommand('git', ['-C', ws, 'rev-parse', '--verify', 'HEAD^{commit}'], '', shaOut) = 0 then
-    FTargetSha := Trim(shaOut);
+    AOutSha := Trim(shaOut);
 
-  EmitProgress(0.15);
   Result := not IsAbortRequested();
+end;
+
+function TUpdaterPipelineWorker.EnsureRepoSynced(): Boolean;
+begin
+  EmitProgress(0.05);
+  Result := EnsureTargetRepoSynced(utBlaise, False, FTargetSha);
+  if Result then
+    EmitProgress(0.15);
 end;
 
 function TUpdaterPipelineWorker.EnsureSeedRelease(out ASeedTag: string): Boolean;
@@ -1440,56 +1651,248 @@ begin
   Result := True;
 end;
 
+function TUpdaterPipelineWorker.ResolveActiveCompiler(): string;
+var
+  binDir, candidate: string;
+begin
+  binDir := ExcludeTrailingPathDelimiter(ExpandHomePath(FConfig.BinInstallDir));
+  if FConfig.BlaiseEnabled and FConfig.InstallSymlinks and (binDir <> '') then
+  begin
+    candidate := binDir + '/blaise';
+    if IsExecutableFile(candidate) then
+      Exit(candidate);
+  end;
+  if IsExecutableFile(FRollingPreBin) then
+    Exit(FRollingPreBin);
+  Result := FindActiveBlaiseBinary(FConfig);
+end;
+
+function TUpdaterPipelineWorker.RunPasbuildGoalForTarget(ATarget: TUpdaterTarget;
+  const AGoal, ACompilerBin: string; ANoIncremental: Boolean): Boolean;
+var
+  pasbuildExe, ws, prefix: string;
+  rc: Int32;
+begin
+  prefix := '[' + TargetShortName(ATarget) + ']';
+  pasbuildExe := FindPasbuildExecutable();
+  if pasbuildExe = '' then
+  begin
+    EmitLog('ERROR: ' + prefix + ' pasbuild executable not found in PATH or ~/blaise/pasbuild.');
+    Exit(False);
+  end;
+  if not IsExecutableFile(ACompilerBin) then
+  begin
+    EmitLog('ERROR: ' + prefix + ' Blaise compiler executable not found.');
+    Exit(False);
+  end;
+
+  ws := ExcludeTrailingPathDelimiter(ExpandHomePath(GetTargetRepoView(FConfig, ATarget).WorkspaceDir));
+  if not FileExists(ws + '/project.xml') then
+  begin
+    EmitLog('ERROR: ' + prefix + ' Missing project.xml in ' + ws);
+    Exit(False);
+  end;
+
+  if ANoIncremental then
+  begin
+    EmitLog('$ ' + pasbuildExe + ' ' + AGoal + ' --compiler ' + ACompilerBin + ' --no-incremental');
+    rc := RunStreamingCommand(pasbuildExe, [AGoal, '--compiler', ACompilerBin, '--no-incremental'], ws);
+  end
+  else
+  begin
+    EmitLog('$ ' + pasbuildExe + ' ' + AGoal + ' --compiler ' + ACompilerBin);
+    rc := RunStreamingCommand(pasbuildExe, [AGoal, '--compiler', ACompilerBin], ws);
+  end;
+
+  if rc <> 0 then
+  begin
+    EmitLog('ERROR: ' + prefix + ' pasbuild ' + AGoal + ' exited with code ' + IntToStr(rc));
+    Exit(False);
+  end;
+  Result := not IsAbortRequested();
+end;
+
+function TUpdaterPipelineWorker.RunBlaiseUIPipeline(): Boolean;
+var
+  compilerBin: string;
+begin
+  Result := False;
+  EmitLog('--- Target: BlaiseUI ---');
+  if not EnsureTargetRepoSynced(utBlaiseUI, True, FBlaiseUISha) then
+    Exit(False);
+
+  compilerBin := ResolveActiveCompiler();
+  EmitPhase(upBuildBlaiseUI, -1.0);
+  if not RunPasbuildGoalForTarget(utBlaiseUI, 'install', compilerBin, FConfig.BlaiseUI.NoIncremental) then
+    Exit(False);
+
+  if FConfig.BlaiseUI.RunTests then
+  begin
+    EmitPhase(upTestBlaiseUI, -1.0);
+    if not RunPasbuildGoalForTarget(utBlaiseUI, 'test', compilerBin, FConfig.BlaiseUI.NoIncremental) then
+      Exit(False);
+  end;
+
+  if FBlaiseUISha <> '' then
+    EmitBuiltCommit(FBlaiseUISha, utBlaiseUI);
+
+  EmitLog('[BlaiseUI] Packages installed cleanly via pasbuild install.');
+  Result := True;
+end;
+
+function TUpdaterPipelineWorker.RunHexagramPipeline(): Boolean;
+var
+  compilerBin, ws, installDir, appBin, cliBin: string;
+begin
+  Result := False;
+  EmitLog('--- Target: Hexagram IDE ---');
+  if not EnsureTargetRepoSynced(utHexagram, True, FHexagramSha) then
+    Exit(False);
+
+  if (FindInstalledPasbuildPackageDir('bui-widgets', '') = '') and
+     (FindInstalledPasbuildPackageDir('bui-core', '') = '') then
+  begin
+    EmitLog('ERROR: [Hexagram] BlaiseUI packages are not installed in ~/.pasbuild/repository.');
+    EmitLog('Enable BlaiseUI target or install BlaiseUI before building Hexagram.');
+    Exit(False);
+  end;
+
+  compilerBin := ResolveActiveCompiler();
+  EmitPhase(upBuildHexagram, -1.0);
+  if not RunPasbuildGoalForTarget(utHexagram, 'compile', compilerBin, FConfig.Hexagram.NoIncremental) then
+    Exit(False);
+
+  if FConfig.Hexagram.RunTests then
+  begin
+    EmitPhase(upTestHexagram, -1.0);
+    if not RunPasbuildGoalForTarget(utHexagram, 'test', compilerBin, FConfig.Hexagram.NoIncremental) then
+      Exit(False);
+  end;
+
+  ws := ExcludeTrailingPathDelimiter(ExpandHomePath(FConfig.Hexagram.WorkspaceDir));
+  appBin := ws + '/app/target/hexagram';
+  cliBin := ws + '/cli/target/hexagram-cli';
+
+  if FConfig.Hexagram.InstallSymlinks then
+  begin
+    EmitPhase(upInstallHexagram, -1.0);
+    installDir := ExcludeTrailingPathDelimiter(ExpandHomePath(FConfig.BinInstallDir));
+    ForceDirectories(installDir);
+    if IsExecutableFile(appBin) then
+    begin
+      EnsureSymlink(appBin, installDir + '/hexagram');
+      EmitLog('[install] Symlinked ' + installDir + '/hexagram -> ' + appBin);
+    end
+    else
+      EmitLog('WARNING: [Hexagram] Built binary not found at ' + appBin);
+
+    if IsExecutableFile(cliBin) then
+    begin
+      EnsureSymlink(cliBin, installDir + '/hexagram-cli');
+      EmitLog('[install] Symlinked ' + installDir + '/hexagram-cli -> ' + cliBin);
+    end;
+  end;
+
+  if FHexagramSha <> '' then
+    EmitBuiltCommit(FHexagramSha, utHexagram);
+
+  EmitLog('[Hexagram] Build completed cleanly.');
+  Result := True;
+end;
+
 procedure TUpdaterPipelineWorker.RunDryRunPipeline();
 var
   ev: TUpdaterEvent;
 begin
-  EmitPhase(upSyncRepo, 0.10);
-  EmitLog('[dry-run] Would sync ' + FConfig.RepoUrl + ' (' + FConfig.Branch + ') into ' + FConfig.WorkspaceDir);
-  FtSleep(30);
-  if IsAbortRequested() then
+  if FConfig.BlaiseEnabled then
   begin
-    ClearUpdaterEvent(ev);
-    ev.Kind := uePipelineDone;
-    ev.Phase := upAborted;
-    ev.Success := False;
-    PushEvent(ev);
-    Exit;
+    EmitPhase(upSyncRepo, 0.10);
+    EmitLog('[dry-run] [Blaise] Would sync ' + FConfig.RepoUrl + ' (' + FConfig.Branch + ') into ' + FConfig.WorkspaceDir);
+    FtSleep(25);
+    if IsAbortRequested() then
+    begin
+      ClearUpdaterEvent(ev);
+      ev.Kind := uePipelineDone;
+      ev.Phase := upAborted;
+      ev.Success := False;
+      PushEvent(ev);
+      Exit;
+    end;
+
+    EmitPhase(upDownloadSeed, 0.20);
+    EmitLog('[dry-run] [Blaise] Would ensure release seed tag: ' + FConfig.SeedReleaseTag);
+    FtSleep(25);
+
+    if FConfig.FastDirectFirst then
+    begin
+      EmitPhase(upDirectTry, 0.30);
+      EmitLog('[dry-run] [Blaise] Would try 1-step direct build + smoke test before rolling fallback');
+    end
+    else
+    begin
+      EmitPhase(upRollingBootstrap, 0.35);
+      EmitLog('[dry-run] [1/2] abc1234  simulated pure-Pascal rolling step');
+      EmitLog('[dry-run] [2/2] def5678  simulated final commit step');
+    end;
+    FtSleep(25);
+
+    EmitPhase(upStageCompiler, 0.45);
+    EmitLog('[dry-run] [Blaise] Would build compiler target binary via pasbuild');
+    if FConfig.VerifyFixpoint then
+    begin
+      EmitPhase(upFixpointCheck, 0.52);
+      EmitLog('[dry-run] [Blaise] Would verify stage-2 == stage-3 BINARY_FIXPOINT_OK in Pascal');
+    end;
+    EmitPhase(upInstallSymlinks, 0.58);
+    EmitLog('[dry-run] [Blaise] Would write blaise.cfg and symlink into ' + FConfig.BinInstallDir);
   end;
 
-  EmitPhase(upDownloadSeed, 0.25);
-  EmitLog('[dry-run] Would ensure release seed tag: ' + FConfig.SeedReleaseTag);
-  FtSleep(30);
-
-  if FConfig.FastDirectFirst then
+  if FConfig.BlaiseUI.Enabled and (not IsAbortRequested()) then
   begin
-    EmitPhase(upDirectTry, 0.45);
-    EmitLog('[dry-run] Would try 1-step direct build + smoke test before rolling fallback');
-  end
-  else
-  begin
-    EmitPhase(upRollingBootstrap, 0.55);
-    EmitLog('[dry-run] [1/2] abc1234  simulated pure-Pascal rolling step');
-    EmitLog('[dry-run] [2/2] def5678  simulated final commit step');
+    EmitPhase(upBuildBlaiseUI, 0.68);
+    EmitLog('[dry-run] [BlaiseUI] Would sync ' + FConfig.BlaiseUI.RepoUrl + ' (' + FConfig.BlaiseUI.Branch + ') into ' + FConfig.BlaiseUI.WorkspaceDir);
+    EmitLog('[dry-run] [BlaiseUI] Would run pasbuild install --compiler blaise');
+    if FConfig.BlaiseUI.RunTests then
+    begin
+      EmitPhase(upTestBlaiseUI, 0.74);
+      EmitLog('[dry-run] [BlaiseUI] Would run pasbuild test --compiler blaise');
+    end;
+    FtSleep(25);
   end;
-  FtSleep(30);
 
-  EmitPhase(upStageCompiler, 0.80);
-  EmitLog('[dry-run] Would build compiler target binary via pasbuild');
-  if FConfig.VerifyFixpoint then
+  if FConfig.Hexagram.Enabled and (not IsAbortRequested()) then
   begin
-    EmitPhase(upFixpointCheck, 0.90);
-    EmitLog('[dry-run] Would verify stage-2 == stage-3 BINARY_FIXPOINT_OK in Pascal');
+    EmitPhase(upBuildHexagram, 0.84);
+    EmitLog('[dry-run] [Hexagram] Would sync ' + FConfig.Hexagram.RepoUrl + ' (' + FConfig.Hexagram.Branch + ') into ' + FConfig.Hexagram.WorkspaceDir);
+    EmitLog('[dry-run] [Hexagram] Would run pasbuild compile --compiler blaise');
+    if FConfig.Hexagram.RunTests then
+    begin
+      EmitPhase(upTestHexagram, 0.90);
+      EmitLog('[dry-run] [Hexagram] Would run pasbuild test --compiler blaise');
+    end;
+    if FConfig.Hexagram.InstallSymlinks then
+    begin
+      EmitPhase(upInstallHexagram, 0.96);
+      EmitLog('[dry-run] [Hexagram] Would symlink hexagram and hexagram-cli into ' + FConfig.BinInstallDir);
+    end;
+    FtSleep(25);
   end;
-  EmitPhase(upInstallSymlinks, 0.98);
-  EmitLog('[dry-run] Would write blaise.cfg and symlink into ' + FConfig.BinInstallDir);
 
   EmitProgress(1.0);
   ClearUpdaterEvent(ev);
   ev.Kind := uePipelineDone;
-  ev.Phase := upCompleted;
-  ev.Success := True;
-  ev.Status := InspectLocalStatus(FConfig);
+  if IsAbortRequested() then
+  begin
+    ev.Phase := upAborted;
+    ev.Success := False;
+  end
+  else
+  begin
+    ev.Phase := upCompleted;
+    ev.Success := True;
+  end;
+  ev.AllStatus := InspectAllTargetsStatus(FConfig);
+  ev.Status := ev.AllStatus.Items[Ord(utBlaise)];
   PushEvent(ev);
 end;
 
@@ -1506,34 +1909,59 @@ begin
     Exit;
   end;
 
-  ok := False;
+  ok := True;
   seedTag := '';
   finalPhase := upFailed;
 
-  if EnsureRepoSynced() and EnsureSeedRelease(seedTag) then
+  if FConfig.BlaiseEnabled then
   begin
-    bootOk := TryDirectOneStepBuild(seedTag);
-    if (not bootOk) and (not IsAbortRequested()) then
-      bootOk := RunPascalRollingBootstrap(seedTag);
-
-    if bootOk and
-       BuildCompilerStage() and
-       RunPascalFixpointCheck() and
-       InstallBinariesAndCfg(seedTag) then
+    ok := False;
+    EmitLog('--- Target: Blaise Compiler ---');
+    if EnsureRepoSynced() and EnsureSeedRelease(seedTag) then
     begin
-      ok := True;
-      finalPhase := upCompleted;
+      bootOk := TryDirectOneStepBuild(seedTag);
+      if (not bootOk) and (not IsAbortRequested()) then
+        bootOk := RunPascalRollingBootstrap(seedTag);
+
+      if bootOk and
+         BuildCompilerStage() and
+         RunPascalFixpointCheck() and
+         InstallBinariesAndCfg(seedTag) then
+        ok := True;
     end;
   end;
 
-  if (not ok) and IsAbortRequested() then
+  if ok and FConfig.BlaiseUI.Enabled and (not IsAbortRequested()) then
+  begin
+    EmitProgress(0.60);
+    ok := RunBlaiseUIPipeline();
+    if ok then
+      EmitProgress(0.78);
+  end;
+
+  if ok and FConfig.Hexagram.Enabled and (not IsAbortRequested()) then
+  begin
+    EmitProgress(0.80);
+    ok := RunHexagramPipeline();
+  end;
+
+  if IsAbortRequested() then
+  begin
+    ok := False;
     finalPhase := upAborted;
+  end
+  else if ok then
+  begin
+    EmitProgress(1.0);
+    finalPhase := upCompleted;
+  end;
 
   ClearUpdaterEvent(ev);
   ev.Kind := uePipelineDone;
   ev.Phase := finalPhase;
   ev.Success := ok;
-  ev.Status := InspectLocalStatus(FConfig);
+  ev.AllStatus := InspectAllTargetsStatus(FConfig);
+  ev.Status := ev.AllStatus.Items[Ord(utBlaise)];
   PushEvent(ev);
 end;
 
