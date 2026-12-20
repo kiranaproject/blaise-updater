@@ -95,6 +95,63 @@ case "${TARGET}" in
     pasbuild compile --compiler "${BLAISE_BIN}"
     exec ./target/blaise-updater "$@"
     ;;
+  windows)
+    echo "==> Cross-compiling blaise-updater.exe (windows-x86_64)..."
+    shift 1 || true
+    ensure_ftml
+    mkdir -p target/windows ../florialib/target/windows/units
+    "${BLAISE_BIN}" --target windows-x86_64 \
+      --source src/main/pascal/blaise-updater.pas \
+      --unit-cache ../florialib/target/windows/units \
+      --unit-path ../florialib/core/src/main/pascal \
+      --unit-path ../florialib/path/src/main/pascal \
+      --unit-path ../florialib/image/src/main/pascal \
+      --unit-path ../florialib/dom/src/main/pascal \
+      --unit-path ../florialib/text/src/main/pascal \
+      --unit-path ../florialib/canvas/src/main/pascal \
+      --unit-path ../florialib/svg/src/main/pascal \
+      --unit-path ../florialib/gpu/src/main/pascal \
+      --unit-path ../florialib/x11/src/main/pascal \
+      --unit-path ../florialib/win32/src/main/pascal \
+      --unit-path ../florialib/toolkit/src/main/pascal \
+      --unit-path ../florialib/ftml/src/main/pascal \
+      --unit-path ../floriajs/src/main/pascal \
+      --unit-path src/main/pascal \
+      --output target/blaise-updater.exe "$@"
+    ;;
+  wine-test)
+    echo "==> Cross-compiling and running blaise-updater tests under Wine..."
+    shift 1 || true
+    ensure_ftml
+    mkdir -p target/windows ../florialib/target/windows/units
+    "${BLAISE_BIN}" --target windows-x86_64 \
+      --source src/test/pascal/TestRunner.pas \
+      --unit-cache ../florialib/target/windows/units \
+      --unit-path ../florialib/core/src/main/pascal \
+      --unit-path ../florialib/path/src/main/pascal \
+      --unit-path ../florialib/image/src/main/pascal \
+      --unit-path ../florialib/dom/src/main/pascal \
+      --unit-path ../florialib/text/src/main/pascal \
+      --unit-path ../florialib/canvas/src/main/pascal \
+      --unit-path ../florialib/svg/src/main/pascal \
+      --unit-path ../florialib/gpu/src/main/pascal \
+      --unit-path ../florialib/x11/src/main/pascal \
+      --unit-path ../florialib/win32/src/main/pascal \
+      --unit-path ../florialib/toolkit/src/main/pascal \
+      --unit-path ../florialib/ftml/src/main/pascal \
+      --unit-path ../floriajs/src/main/pascal \
+      --unit-path src/main/pascal \
+      --unit-path src/test/pascal \
+      --output target/windows/TestRunner.exe
+    WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=}" WINEDEBUG="${WINEDEBUG:--all}" \
+      wine target/windows/TestRunner.exe "$@"
+    ;;
+  wine)
+    shift 1 || true
+    "$0" windows
+    WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=}" WINEDEBUG="${WINEDEBUG:--all}" \
+      exec wine target/blaise-updater.exe "$@"
+    ;;
   fpc)
     echo "Error: the Free Pascal Compiler target is no longer supported; use ./build.sh blaise." >&2
     exit 1

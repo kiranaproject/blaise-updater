@@ -8,7 +8,7 @@ interface
 uses
   Classes, SysUtils, Math, blaise.testing,
   Floria.Toolkit, Floria.Toolkit.Types,
-  BlaiseUpdater.Model, BlaiseUpdater.Window;
+  BlaiseUpdater.Model, BlaiseUpdater.Worker, BlaiseUpdater.Window;
 
 type
   TBlaiseUpdaterWindowTest = class(TTestCase)
@@ -26,12 +26,11 @@ type
 
 implementation
 
-function libc_getpid(): Int32; external name 'getpid';
-
 procedure TBlaiseUpdaterWindowTest.SetUp();
 begin
   FtApp().Initialize();
-  FTestIniPath := Format('/tmp/blaise_updater_win_test_%d_%d.ini', [libc_getpid(), Random(100000)]);
+  FTestIniPath := IncludeTrailingPathDelimiter(GetTempDir()) +
+    Format('blaise_updater_win_test_%d_%d.ini', [GetCurrentPid(), Random(100000)]);
   FWindow := TBlaiseUpdaterWindow.Create(FTestIniPath, False);
 end;
 

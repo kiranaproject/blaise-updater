@@ -902,7 +902,7 @@ begin
   view := GetTargetRepoView(FConfig, FActiveTarget);
   startDir := view.WorkspaceDir;
   if not DirectoryExists(startDir) then
-    startDir := GetEnvironmentVariable('HOME');
+    startDir := GetUserHomeDir();
   picked := FtDialogSelectFolder('Select ' + TargetName(FActiveTarget) + ' Workspace Directory', startDir);
   if picked <> '' then
   begin

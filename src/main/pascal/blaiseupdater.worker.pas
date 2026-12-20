@@ -115,10 +115,24 @@ function FindPasbuildExecutable(): string;
 function ReadCompilerVersionFromSource(const AWorkspaceDir: string): string;
 function RunCaptureCommand(const AExecutable: string; const AParams: array of string;
   const ACwd: string; out AOutput: string): Int32;
+function GetCurrentPid(): Int32;
 
 implementation
 
+{$IFDEF WINDOWS}
+function win32_GetCurrentProcessId(): UInt32; cdecl; external 'kernel32' name 'GetCurrentProcessId';
+{$ELSE}
 function libc_getpid(): Int32; external name 'getpid';
+{$ENDIF}
+
+function GetCurrentPid(): Int32;
+begin
+  {$IFDEF WINDOWS}
+  Result := Int32(win32_GetCurrentProcessId());
+  {$ELSE}
+  Result := libc_getpid();
+  {$ENDIF}
+end;
 
 procedure ClearUpdaterEvent(out AEv: TUpdaterEvent);
 begin
@@ -233,7 +247,11 @@ end;
 
 function IsExecutableFile(const APath: string): Boolean;
 begin
+  {$IFDEF WINDOWS}
+  Result := (APath <> '') and (GetFileKind(APath, True) = fkFile);
+  {$ELSE}
   Result := (APath <> '') and (GetFileKind(APath, True) = fkFile) and IsExecutable(APath);
+  {$ENDIF}
 end;
 
 function FindExecutableInPath(const AExeName: string): string;
@@ -245,13 +263,21 @@ begin
   Result := '';
   pathEnv := GetEnvironmentVariable('PATH');
   if pathEnv = '' then Exit;
+  {$IFDEF WINDOWS}
+  parts := SplitChar(pathEnv, Ord(';'));
+  {$ELSE}
   parts := SplitChar(pathEnv, Ord(':'));
+  {$ENDIF}
   for i := 0 to parts.Count - 1 do
   begin
     if Trim(parts[i]) = '' then Continue;
     candidate := IncludeTrailingPathDelimiter(parts[i]) + AExeName;
     if IsExecutableFile(candidate) then
       Exit(candidate);
+    {$IFDEF WINDOWS}
+    if (Pos('.exe', LowerCase(AExeName)) < 0) and IsExecutableFile(candidate + '.exe') then
+      Exit(candidate + '.exe');
+    {$ENDIF}
   end;
 end;
 
@@ -262,12 +288,19 @@ begin
   Result := FindExecutableInPath('pasbuild');
   if Result <> '' then Exit;
 
-  homeDir := IncludeTrailingPathDelimiter(GetEnvironmentVariable('HOME'));
+  homeDir := IncludeTrailingPathDelimiter(GetUserHomeDir());
+  {$IFDEF WINDOWS}
+  candidate := homeDir + 'blaise\pasbuild\pasbuild.exe';
+  if IsExecutableFile(candidate) then Exit(candidate);
+  candidate := homeDir + '.local\bin\pasbuild.exe';
+  if IsExecutableFile(candidate) then Exit(candidate);
+  {$ELSE}
   candidate := homeDir + 'blaise/pasbuild/pasbuild';
   if IsExecutableFile(candidate) then Exit(candidate);
 
   candidate := homeDir + '.local/bin/pasbuild';
   if IsExecutableFile(candidate) then Exit(candidate);
+  {$ENDIF}
 end;
 
 function FindInstalledPasbuildPackageDir(const APkgName, AVersionHint: string): string;
@@ -277,7 +310,7 @@ var
   i: Int32;
 begin
   Result := '';
-  repoBase := IncludeTrailingPathDelimiter(GetEnvironmentVariable('HOME')) + '.pasbuild/repository/';
+  repoBase := IncludeTrailingPathDelimiter(GetUserHomeDir()) + '.pasbuild/repository/';
   pkgDir := repoBase + APkgName;
   if not DirectoryExists(pkgDir) then Exit;
 
@@ -1031,7 +1064,7 @@ var
   rc: Int32;
 begin
   Result := False;
-  tmpDir := Format('/tmp/blaise_smoke_%d_%d', [libc_getpid(), Random(100000)]);
+  tmpDir := IncludeTrailingPathDelimiter(GetTempDir()) + Format('blaise_smoke_%d_%d', [GetCurrentPid(), Random(100000)]);
   ForceDirectories(tmpDir);
   pasPath := tmpDir + '/smoke.pas';
   exePath := tmpDir + '/smoke';
@@ -1239,7 +1272,7 @@ begin
       ExpectedReleaseTarballName(ASeedTag, DetectHostPlatformSuffix());
 
   ForceDirectories(seedDir);
-  tarTmp := '/tmp/blaise-' + ASeedTag + '-' + IntToStr(libc_getpid()) + '.tar.gz';
+  tarTmp := IncludeTrailingPathDelimiter(GetTempDir()) + 'blaise-' + ASeedTag + '-' + IntToStr(GetCurrentPid()) + '.tar.gz';
   try
     EmitLog('$ curl -fL -o ' + tarTmp + ' ' + tarUrl);
     rc := RunStreamingCommand('curl', ['-fL', '--retry', '2', '-o', tarTmp, tarUrl], ws);
@@ -1425,7 +1458,7 @@ begin
     Exit(True);
   end;
 
-  wt := Format('/tmp/blaise_rollboot_%d_%d', [libc_getpid(), Random(100000)]);
+  wt := IncludeTrailingPathDelimiter(GetTempDir()) + Format('blaise_rollboot_%d_%d', [GetCurrentPid(), Random(100000)]);
   try
     rc := RunCaptureCommand('git', ['-C', ws, 'worktree', 'add', '--detach', wt, startSha], '', revOut);
     if rc <> 0 then
@@ -1543,7 +1576,7 @@ begin
 
   EmitPhase(upFixpointCheck, 0.86);
 
-  workDir := Format('/tmp/fpbin_%d_%d', [libc_getpid(), Random(100000)]);
+  workDir := IncludeTrailingPathDelimiter(GetTempDir()) + Format('fpbin_%d_%d', [GetCurrentPid(), Random(100000)]);
   stage2Dir := workDir + '/stage2';
   stage3Dir := workDir + '/stage3';
   stage2Bin := stage2Dir + '/blaise';

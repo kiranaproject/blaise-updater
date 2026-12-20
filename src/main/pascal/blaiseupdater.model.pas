@@ -105,6 +105,7 @@ type
     Items: array[0..2] of TLocalBlaiseStatus;
   end;
 
+function GetUserHomeDir(): string;
 function DefaultConfigIniPath(): string;
 function DefaultUpdaterConfig(): TUpdaterConfig;
 procedure ClearLocalBlaiseStatus(out AStatus: TLocalBlaiseStatus);
@@ -296,15 +297,31 @@ begin
   Result := Trim(Copy(content, pStart, pEnd));
 end;
 
+function GetUserHomeDir(): string;
+var
+  drv, pth: string;
+begin
+  Result := GetEnvironmentVariable('HOME');
+  if Result = '' then
+    Result := GetEnvironmentVariable('USERPROFILE');
+  if Result = '' then
+  begin
+    drv := GetEnvironmentVariable('HOMEDRIVE');
+    pth := GetEnvironmentVariable('HOMEPATH');
+    if (drv <> '') and (pth <> '') then
+      Result := drv + pth;
+  end;
+end;
+
 function ExpandHomePath(const APath: string): string;
 var
   homeDir: string;
 begin
   Result := Trim(APath);
   if Result = '' then Exit('');
-  if (Result = '~') or ((Length(Result) >= 2) and (Copy(Result, 0, 2) = '~/')) then
+  if (Result = '~') or ((Length(Result) >= 2) and ((Copy(Result, 0, 2) = '~/') or (Copy(Result, 0, 2) = '~\'))) then
   begin
-    homeDir := ExcludeTrailingPathDelimiter(GetEnvironmentVariable('HOME'));
+    homeDir := ExcludeTrailingPathDelimiter(GetUserHomeDir());
     if homeDir <> '' then
     begin
       if Result = '~' then
@@ -319,24 +336,36 @@ function DefaultConfigIniPath(): string;
 var
   cfgHome: string;
 begin
+  {$IFDEF WINDOWS}
+  cfgHome := GetEnvironmentVariable('APPDATA');
+  if cfgHome = '' then
+    cfgHome := IncludeTrailingPathDelimiter(GetUserHomeDir()) + '.config';
+  Result := IncludeTrailingPathDelimiter(cfgHome) + 'kirana\blaise-updater.ini';
+  {$ELSE}
   cfgHome := GetEnvironmentVariable('XDG_CONFIG_HOME');
   if cfgHome = '' then
-    cfgHome := IncludeTrailingPathDelimiter(GetEnvironmentVariable('HOME')) + '.config';
+    cfgHome := IncludeTrailingPathDelimiter(GetUserHomeDir()) + '.config';
   Result := IncludeTrailingPathDelimiter(cfgHome) + 'kirana/blaise-updater.ini';
+  {$ENDIF}
 end;
 
 function DefaultUpdaterConfig(): TUpdaterConfig;
 var
-  homeDir: string;
+  homeDir, sep: string;
 begin
-  homeDir := IncludeTrailingPathDelimiter(GetEnvironmentVariable('HOME'));
+  {$IFDEF WINDOWS}
+  sep := '\';
+  {$ELSE}
+  sep := '/';
+  {$ENDIF}
+  homeDir := IncludeTrailingPathDelimiter(GetUserHomeDir());
   Result.BlaiseEnabled := True;
-  Result.WorkspaceDir := homeDir + 'blaise/files';
+  Result.WorkspaceDir := homeDir + 'blaise' + sep + 'files';
   Result.RepoUrl := 'https://github.com/graemeg/blaise.git';
   Result.Branch := 'master';
   Result.TargetRef := 'HEAD';
   Result.SeedReleaseTag := 'auto';
-  Result.BinInstallDir := homeDir + '.local/bin';
+  Result.BinInstallDir := homeDir + '.local' + sep + 'bin';
   Result.LastBuiltSha := '';
   Result.FastDirectFirst := True;
   Result.VerifyFixpoint := True;
@@ -345,7 +374,7 @@ begin
   Result.DryRun := False;
 
   Result.BlaiseUI.Enabled := True;
-  Result.BlaiseUI.WorkspaceDir := homeDir + 'blaise/BlaiseUI';
+  Result.BlaiseUI.WorkspaceDir := homeDir + 'blaise' + sep + 'BlaiseUI';
   Result.BlaiseUI.RepoUrl := 'https://github.com/graemeg/BlaiseUI.git';
   Result.BlaiseUI.Branch := 'master';
   Result.BlaiseUI.TargetRef := 'HEAD';
@@ -355,7 +384,7 @@ begin
   Result.BlaiseUI.InstallSymlinks := False;
 
   Result.Hexagram.Enabled := True;
-  Result.Hexagram.WorkspaceDir := homeDir + 'blaise/hexagram';
+  Result.Hexagram.WorkspaceDir := homeDir + 'blaise' + sep + 'hexagram';
   Result.Hexagram.RepoUrl := 'https://github.com/graemeg/hexagram.git';
   Result.Hexagram.Branch := 'master';
   Result.Hexagram.TargetRef := 'HEAD';

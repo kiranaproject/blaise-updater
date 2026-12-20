@@ -25,14 +25,13 @@ type
 
 implementation
 
-function libc_getpid(): Int32; external name 'getpid';
-
 procedure TBlaiseUpdaterModelTest.TestDefaultAndIniRoundTrip();
 var
   tmpIni: string;
   cfg, loaded: TUpdaterConfig;
 begin
-  tmpIni := Format('/tmp/blaise_updater_test_%d_%d.ini', [libc_getpid(), Random(100000)]);
+  tmpIni := IncludeTrailingPathDelimiter(GetTempDir()) +
+    Format('blaise_updater_test_%d_%d.ini', [GetCurrentPid(), Random(100000)]);
   try
     cfg := DefaultUpdaterConfig();
     cfg.WorkspaceDir := '/tmp/blaise_ws_test';
@@ -223,7 +222,7 @@ begin
   AssertEquals('PreRelease dir normalizes snapshot', 'v0.16.2-pre', ComputePreReleaseDirName('0.16.2-SNAPSHOT'));
   AssertEquals('PreRelease dir normalizes release', 'v0.17.0-pre', ComputePreReleaseDirName('0.17.0'));
 
-  tmpDir := Format('/tmp/bu_cmp_test_%d', [libc_getpid()]);
+  tmpDir := IncludeTrailingPathDelimiter(GetTempDir()) + Format('bu_cmp_test_%d', [GetCurrentPid()]);
   ForceDirectories(tmpDir);
   fileA := tmpDir + '/a.bin';
   fileB := tmpDir + '/b.bin';
@@ -261,7 +260,7 @@ var
   cfg: TUpdaterConfig;
   allSt: TAllTargetStatus;
 begin
-  tmpRoot := Format('/tmp/bu_multi_test_%d', [libc_getpid()]);
+  tmpRoot := IncludeTrailingPathDelimiter(GetTempDir()) + Format('bu_multi_test_%d', [GetCurrentPid()]);
   buiDir := tmpRoot + '/BlaiseUI';
   hexDir := tmpRoot + '/hexagram';
   appDir := hexDir + '/app/target';
